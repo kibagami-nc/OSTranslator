@@ -6,15 +6,20 @@ Traduit en direct le texte affiché à l'écran. Une fenêtre transparente, touj
 
 ## Fonctionnement
 
-1. **Capture** de l'écran (`xcap`), une fois par seconde par défaut.
-2. **Détection de changement** sur une grille de luminance : rien n'est relancé si l'écran n'a pas bougé.
-3. **OCR** avec Tesseract : blocs de texte et leurs positions.
-4. **Traduction** (DeepL ou LibreTranslate), avec cache.
-5. **Overlay** (`egui`) : chaque traduction est dessinée à l'emplacement du texte d'origine.
+Mode direct (par défaut, `capture.live = true`) :
+
+1. **Capture continue** de l'écran (`xcap`) à 15 images/s (`capture.fps`). Sous Windows, via l'enregistreur DXGI, qui ne livre une image que lorsque l'écran change.
+2. **Suivi** : chaque image est réduite en niveaux de gris (≈ 3 ms en 1080p). Les traductions affichées sont recalées sur leur texte d'origine à chaque image, ce qui leur permet de suivre un défilement ou une fenêtre déplacée sans attendre l'OCR. Une traduction dont le texte a changé ou disparu est retirée tout de suite.
+3. **Zones modifiées** : l'image est comparée à la dernière image lue. Seules les zones qui ont changé sont relues, élargies aux paragraphes qu'elles touchent.
+4. **OCR** avec Tesseract, lancé dès que l'écran est immobile depuis `settle_ms` (150 ms), ou au plus tard après `max_wait_ms` s'il bouge sans arrêt. Les zones sont lues en parallèle par plusieurs processus Tesseract (`ocr.threads`).
+5. **Traduction** (DeepL ou LibreTranslate) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau.
+6. **Overlay** (`egui`) : chaque traduction est dessinée à l'emplacement du texte d'origine, avec un léger glissement quand elle bouge et un fondu quand elle apparaît ou disparaît (`overlay.animate`).
+
+`capture.live = false` revient à l'ancien fonctionnement : une passe complète toutes les `interval_ms`.
 
 - Le fond de chaque traduction reprend la couleur autour du texte d'origine, avec un texte noir ou blanc selon le contraste.
 - **Windows** : l'overlay est exclu des captures par l'OS (`WDA_EXCLUDEFROMCAPTURE`). Il reste visible en permanence et l'OCR ne relit jamais sa propre traduction.
-- **Linux** : aucun équivalent standard. L'overlay s'efface pendant ~120 ms avant chaque capture (mode `hide`).
+- **Linux** : aucun équivalent standard (mode `hide`). Les captures continues contiennent donc l'overlay : les zones qu'il couvre sont ignorées pour détecter les changements, et l'overlay ne s'efface (~120 ms) que pour l'image envoyée à l'OCR, plus une relecture toutes les `hide_refresh_ms` (2,5 s) de ce qui est caché sous les traductions. Le suivi image par image n'est pas possible dans ce mode : après un défilement, les traductions se replacent à la relecture suivante.
 
 ## Prérequis
 
@@ -64,7 +69,10 @@ ostranslator --list-monitors              # liste les écrans
 ostranslator --monitor 1 --source ja      # écran 1, texte japonais
 ostranslator --once --engine debug        # une capture, résultat dans le terminal
 ostranslator --image capture.png          # traite une image (debug OCR)
+ostranslator --replay captures/ -e debug  # rejoue des images dans le moteur du mode direct
 ```
+
+`--replay` fait passer une suite d'images (fichiers, ou dossier lu dans l'ordre alphabétique) dans le moteur du mode direct, sans écran ni overlay, et écrit chaque mise à jour : suivi (`suivi`) et relectures OCR (`ocr`, avec les zones relues). Utile pour comprendre un comportement ou le reproduire.
 
 Raccourcis globaux (configurables) :
 
@@ -82,8 +90,11 @@ Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 - `ocr.languages` : langues Tesseract du texte source (`eng`, `jpn`, `chi_sim`, `eng+fra`...). Par défaut, déduit de `translate.source_lang`.
 - `ocr.psm = 11` : meilleur pour les interfaces et les jeux (texte épars).
 - `ocr.upscale = 2.0` : aide pour le petit texte, au prix de plus de CPU.
-- `capture.interval_ms` : fréquence de capture (1000 par défaut).
+- `capture.fps` : images par seconde du mode direct (15). 20 à 30 rend le suivi plus fluide, au prix d'un peu de CPU.
+- `capture.settle_ms` / `capture.max_wait_ms` : délai d'immobilité avant relecture, et délai maximal si l'écran bouge en continu (vidéo sous-titrée : baisser `max_wait_ms`).
+- `capture.track_radius` : distance maximale (pixels) qu'un texte peut parcourir d'une image à l'autre en restant suivi.
 - `capture.mode` : `auto`, `exclude` (Windows) ou `hide`.
+- `capture.live = false` et `capture.interval_ms` : ancien mode, une passe complète par intervalle.
 
 ## Limitations connues
 

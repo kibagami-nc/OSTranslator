@@ -12,10 +12,13 @@ use crate::capture::{self, ChangeDetector};
 use crate::config::Config;
 use crate::ocr::{Tesseract, TextBlock};
 use crate::translate::CachedTranslator;
+use crate::vision::Rect;
 
 /// Bloc traduit prêt à afficher. Coordonnées en pixels physiques, relatives à l'écran capturé.
 #[derive(Debug, Clone)]
 pub struct RenderBlock {
+    /// Identifiant stable tant que le bloc reste à l'écran (sert aux animations).
+    pub id: u64,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -47,6 +50,9 @@ pub struct Shared {
     pub hidden_for_capture: AtomicBool,
     pub quit: AtomicBool,
     pub state: Mutex<OverlayState>,
+    /// Zones réellement dessinées par l'overlay (pixels physiques). En mode `hide`, le
+    /// mode direct les ignore pour ne pas prendre ses propres traductions pour du nouveau texte.
+    pub drawn: Mutex<Vec<Rect>>,
 }
 
 impl Shared {
@@ -56,6 +62,7 @@ impl Shared {
             hidden_for_capture: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             state: Mutex::new(OverlayState::default()),
+            drawn: Mutex::new(Vec::new()),
         }
     }
 
@@ -68,7 +75,7 @@ impl Shared {
         });
     }
 
-    fn clear_error(&self) {
+    pub fn clear_error(&self) {
         let mut st = self.state.lock().unwrap();
         if st.status.as_ref().is_some_and(|s| s.error) {
             st.status = None;
@@ -85,6 +92,68 @@ pub struct Processor {
 impl Processor {
     pub fn process(&mut self, img: &RgbaImage) -> Result<Vec<RenderBlock>> {
         let blocks = self.ocr.recognize(img)?;
+        self.translate_blocks(img, blocks)
+    }
+
+    /// OCR des seules zones `crops` (pixels de `img`), lancé en parallèle sur `threads`
+    /// processus Tesseract, puis traduction en un seul lot. Coordonnées relatives à `img`.
+    pub fn process_regions(
+        &mut self,
+        img: &RgbaImage,
+        crops: &[Rect],
+        threads: usize,
+    ) -> Result<Vec<RenderBlock>> {
+        let (w, h) = img.dimensions();
+        let full = crops.len() == 1 && crops[0] == Rect::new(0, 0, w as i32, h as i32);
+        if full {
+            return self.process(img);
+        }
+        let ocr = &self.ocr;
+        let threads = threads.max(1);
+        let mut results: Vec<Result<Vec<TextBlock>>> = Vec::with_capacity(crops.len());
+        for chunk in crops.chunks(threads) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|c| {
+                        s.spawn(move || {
+                            let sub = image::imageops::crop_imm(
+                                img, c.x as u32, c.y as u32, c.w as u32, c.h as u32,
+                            )
+                            .to_image();
+                            ocr.recognize(&sub).map(|blocks| {
+                                blocks
+                                    .into_iter()
+                                    .map(|mut b| {
+                                        b.x += c.x as f32;
+                                        b.y += c.y as f32;
+                                        b
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                    })
+                    .collect();
+                for hd in handles {
+                    results.push(
+                        hd.join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("thread OCR interrompu"))),
+                    );
+                }
+            });
+        }
+        let mut blocks = Vec::new();
+        for r in results {
+            blocks.extend(r?);
+        }
+        self.translate_blocks(img, blocks)
+    }
+
+    fn translate_blocks(
+        &mut self,
+        img: &RgbaImage,
+        blocks: Vec<TextBlock>,
+    ) -> Result<Vec<RenderBlock>> {
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
@@ -93,9 +162,11 @@ impl Processor {
         Ok(blocks
             .iter()
             .zip(translated)
-            .map(|(b, text)| {
+            .enumerate()
+            .map(|(i, (b, text))| {
                 let bg = border_color(img, b);
                 RenderBlock {
+                    id: i as u64,
                     x: b.x,
                     y: b.y,
                     w: b.w,

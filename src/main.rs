@@ -3,21 +3,24 @@
 
 mod capture;
 mod config;
+mod live;
 mod ocr;
 mod overlay;
 mod pipeline;
 mod platform;
 mod translate;
+mod vision;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, Engine};
-use crate::pipeline::{Processor, RenderBlock};
+use crate::pipeline::{Processor, RenderBlock, Shared};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -44,6 +47,11 @@ struct Cli {
     /// Traite une image au lieu de l'écran, puis quitte
     #[arg(long, value_name = "FICHIER")]
     image: Option<PathBuf>,
+
+    /// Rejoue une suite d'images (fichiers ou dossier) dans le moteur du mode direct,
+    /// sans overlay, et affiche chaque mise à jour des traductions
+    #[arg(long, value_name = "FICHIER|DOSSIER", num_args = 1..)]
+    replay: Vec<PathBuf>,
 
     /// Index de l'écran à traduire
     #[arg(short, long)]
@@ -129,6 +137,10 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if !cli.replay.is_empty() {
+        return replay(cfg, processor, &cli.replay);
+    }
+
     let (monitor, info) = capture::select_monitor(cfg.capture.monitor)?;
 
     if cli.once {
@@ -138,6 +150,53 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     overlay::run(cfg, info, processor)
+}
+
+fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf]) -> Result<()> {
+    let mut files = Vec::new();
+    for p in inputs {
+        if p.is_dir() {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(p)
+                .with_context(|| format!("lecture de {}", p.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+                    })
+                })
+                .collect();
+            entries.sort();
+            files.extend(entries);
+        } else {
+            files.push(p.clone());
+        }
+    }
+    anyhow::ensure!(!files.is_empty(), "aucune image à rejouer");
+    let shared = Arc::new(Shared::new(true));
+    let engine = live::LiveEngine {
+        monitor_index: 0,
+        processor,
+        shared: shared.clone(),
+        hide_mode: false,
+        config: cfg,
+        wake: Arc::new(|| {}),
+        replay: Some(files),
+    };
+    engine
+        .spawn()
+        .join()
+        .map_err(|_| anyhow::anyhow!("moteur interrompu"))?;
+    if let Some(s) = shared
+        .state
+        .lock()
+        .unwrap()
+        .status
+        .as_ref()
+        .filter(|s| s.error)
+    {
+        anyhow::bail!("{}", s.text);
+    }
+    Ok(())
 }
 
 fn apply_overrides(cfg: &mut Config, cli: &Cli) {

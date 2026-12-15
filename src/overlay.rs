@@ -1,5 +1,6 @@
 //! Fenêtre transparente, sans bordure, toujours au premier plan, qui laisse passer les clics.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,17 +12,90 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::capture::MonitorInfo;
 use crate::config::{CaptureMode, Config, OverlayConfig};
+use crate::live::LiveEngine;
 use crate::pipeline::{Processor, RenderBlock, Shared, Worker};
 use crate::platform;
+use crate::vision;
 
 const STATUS_SECS: f32 = 5.0;
 const MIN_FONT: f32 = 8.0;
+/// Constante de temps du glissement vers la nouvelle position (s).
+const SLIDE_TAU: f32 = 0.045;
+/// Durée d'un fondu entrant ou sortant (s).
+const FADE_SECS: f32 = 0.12;
+/// Au-delà de ce saut (pixels physiques), pas de glissement : on se place directement.
+const SNAP_PX: f32 = 400.0;
+
+/// Bloc à l'écran, avec sa position et son opacité animées.
+struct Shown {
+    block: RenderBlock,
+    x: f32,
+    y: f32,
+    alpha: f32,
+    present: bool,
+}
 
 pub struct OverlayApp {
     shared: Arc<Shared>,
     bg_alpha: u8,
     font_scale: f32,
+    animate: bool,
+    shown: HashMap<u64, Shown>,
     _hotkeys: Option<GlobalHotKeyManager>,
+}
+
+impl OverlayApp {
+    /// Fait avancer les animations de `dt` secondes. Renvoie `true` si elles continuent.
+    fn step(&mut self, blocks: &[RenderBlock], dt: f32) -> bool {
+        for s in self.shown.values_mut() {
+            s.present = false;
+        }
+        for b in blocks {
+            let s = self.shown.entry(b.id).or_insert_with(|| Shown {
+                block: b.clone(),
+                x: b.x,
+                y: b.y,
+                alpha: 0.0,
+                present: true,
+            });
+            s.block = b.clone();
+            s.present = true;
+        }
+        if !self.animate {
+            self.shown.retain(|_, s| s.present);
+            for s in self.shown.values_mut() {
+                s.x = s.block.x;
+                s.y = s.block.y;
+                s.alpha = 1.0;
+            }
+            return false;
+        }
+        let k = 1.0 - (-dt / SLIDE_TAU).exp();
+        let fade = dt / FADE_SECS;
+        let mut busy = false;
+        for s in self.shown.values_mut() {
+            let (dx, dy) = (s.block.x - s.x, s.block.y - s.y);
+            if dx.abs().max(dy.abs()) > SNAP_PX || dx.hypot(dy) < 0.5 {
+                s.x = s.block.x;
+                s.y = s.block.y;
+            } else {
+                s.x += dx * k;
+                s.y += dy * k;
+                busy = true;
+            }
+            let target = if s.present { 1.0 } else { 0.0 };
+            if s.alpha != target {
+                s.alpha = if s.alpha < target {
+                    (s.alpha + fade).min(1.0)
+                } else {
+                    (s.alpha - fade).max(0.0)
+                };
+                busy = true;
+            }
+        }
+        self.shown.retain(|_, s| s.present || s.alpha > 0.0);
+        busy
+    }
 }
 
 impl eframe::App for OverlayApp {
@@ -37,6 +111,7 @@ impl eframe::App for OverlayApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.shared.hidden_for_capture.load(Ordering::Acquire) {
+            self.shared.drawn.lock().unwrap().clear();
             return;
         }
         let ctx = ui.ctx().clone();
@@ -47,10 +122,24 @@ impl eframe::App for OverlayApp {
             egui::Id::unique("ostranslator"),
         ));
 
-        let st = self.shared.state.lock().unwrap();
-        for b in &st.blocks {
-            draw_block(&painter, b, ppp, self.font_scale, self.bg_alpha);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let blocks = self.shared.state.lock().unwrap().blocks.clone();
+        let animating = self.step(&blocks, dt);
+        let mut drawn = Vec::with_capacity(self.shown.len() + 1);
+        let mut order: Vec<&Shown> = self.shown.values().collect();
+        order.sort_by_key(|s| s.block.id);
+        for s in order {
+            let mut b = s.block.clone();
+            b.x = s.x;
+            b.y = s.y;
+            let r = draw_block(&painter, &b, ppp, self.font_scale, self.bg_alpha, s.alpha);
+            drawn.push(to_physical(r, ppp));
         }
+        if animating {
+            ctx.request_repaint();
+        }
+
+        let st = self.shared.state.lock().unwrap();
 
         if let Some(s) = &st.status {
             let age = s.at.elapsed().as_secs_f32();
@@ -63,27 +152,44 @@ impl eframe::App for OverlayApp {
                 let galley =
                     painter.layout(s.text.clone(), FontId::proportional(13.0), color, 520.0);
                 let pos = screen.right_bottom() - galley.size() - Vec2::splat(18.0);
-                painter.rect_filled(
-                    Rect::from_min_size(pos, galley.size()).expand(7.0),
-                    6.0,
-                    Color32::from_black_alpha(210),
-                );
+                let pill = Rect::from_min_size(pos, galley.size()).expand(7.0);
+                painter.rect_filled(pill, 6.0, Color32::from_black_alpha(210));
+                drawn.push(to_physical(pill, ppp));
                 painter.galley(pos, galley, color);
                 if !s.error {
                     ctx.request_repaint_after(Duration::from_secs_f32(STATUS_SECS - age + 0.05));
                 }
             }
         }
+        drop(st);
+        *self.shared.drawn.lock().unwrap() = drawn;
     }
 }
 
+fn to_physical(r: Rect, ppp: f32) -> vision::Rect {
+    let x0 = (r.min.x * ppp).floor() as i32;
+    let y0 = (r.min.y * ppp).floor() as i32;
+    let x1 = (r.max.x * ppp).ceil() as i32;
+    let y1 = (r.max.y * ppp).ceil() as i32;
+    vision::Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 /// Dessine une traduction par-dessus le texte d'origine, en réduisant la police si elle déborde.
-fn draw_block(painter: &egui::Painter, b: &RenderBlock, ppp: f32, scale: f32, bg_alpha: u8) {
+/// Renvoie la zone couverte (points egui).
+fn draw_block(
+    painter: &egui::Painter,
+    b: &RenderBlock,
+    ppp: f32,
+    scale: f32,
+    bg_alpha: u8,
+    alpha: f32,
+) -> Rect {
     let rect = Rect::from_min_size(
         Pos2::new(b.x / ppp, b.y / ppp),
         Vec2::new(b.w / ppp, b.h / ppp),
     );
-    let fg = Color32::from_rgb(b.fg[0], b.fg[1], b.fg[2]);
+    let a = alpha.clamp(0.0, 1.0);
+    let fg = Color32::from_rgba_unmultiplied(b.fg[0], b.fg[1], b.fg[2], (a * 255.0) as u8);
     let wrap = rect.width().max(40.0);
     let mut size = (b.line_height / ppp * 0.85 * scale).clamp(MIN_FONT, 96.0);
     let mut galley = painter.layout(b.text.clone(), FontId::proportional(size), fg, wrap);
@@ -94,10 +200,12 @@ fn draw_block(painter: &egui::Painter, b: &RenderBlock, ppp: f32, scale: f32, bg
         size = (size * 0.88).max(MIN_FONT);
         galley = painter.layout(b.text.clone(), FontId::proportional(size), fg, wrap);
     }
-    let bg = Color32::from_rgba_unmultiplied(b.bg[0], b.bg[1], b.bg[2], bg_alpha);
+    let bg =
+        Color32::from_rgba_unmultiplied(b.bg[0], b.bg[1], b.bg[2], (bg_alpha as f32 * a) as u8);
     let backdrop = Rect::from_min_size(rect.min, galley.size().max(rect.size())).expand(2.0);
     painter.rect_filled(backdrop, 3.0, bg);
-    painter.galley(rect.min, galley, fg);
+    painter.galley_with_override_text_color(rect.min, galley, fg);
+    backdrop
 }
 
 fn setup_hotkeys(
@@ -210,13 +318,18 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 }
             };
             tracing::info!(
-                "écran {} ({}x{} @ {},{}), mode {}",
+                "écran {} ({}x{} @ {},{}), mode {}, {}",
                 info.index,
                 info.width,
                 info.height,
                 info.x,
                 info.y,
-                if hide_mode { "hide" } else { "exclude" }
+                if hide_mode { "hide" } else { "exclude" },
+                if cfg.capture.live {
+                    format!("direct à {} fps", cfg.capture.fps)
+                } else {
+                    format!("une passe toutes les {} ms", cfg.capture.interval_ms)
+                }
             );
 
             let hotkeys = match setup_hotkeys(&cfg.overlay, shared_app.clone(), cc.egui_ctx.clone())
@@ -239,20 +352,36 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
             };
 
             let ctx = cc.egui_ctx.clone();
-            let worker = Worker {
-                monitor_index: info.index,
-                processor,
-                shared: shared_app.clone(),
-                hide_mode,
-                config: cfg.clone(),
-                wake: Box::new(move || ctx.request_repaint()),
+            let handle = if cfg.capture.live {
+                LiveEngine {
+                    monitor_index: info.index,
+                    processor,
+                    shared: shared_app.clone(),
+                    hide_mode,
+                    config: cfg.clone(),
+                    wake: Arc::new(move || ctx.request_repaint()),
+                    replay: None,
+                }
+                .spawn()
+            } else {
+                Worker {
+                    monitor_index: info.index,
+                    processor,
+                    shared: shared_app.clone(),
+                    hide_mode,
+                    config: cfg.clone(),
+                    wake: Box::new(move || ctx.request_repaint()),
+                }
+                .spawn()
             };
-            *worker_slot.lock().unwrap() = Some(worker.spawn());
+            *worker_slot.lock().unwrap() = Some(handle);
 
             Ok(Box::new(OverlayApp {
                 shared: shared_app,
                 bg_alpha: (cfg.overlay.background_opacity.clamp(0.0, 1.0) * 255.0) as u8,
                 font_scale: cfg.overlay.font_scale.clamp(0.3, 4.0),
+                animate: cfg.overlay.animate,
+                shown: HashMap::new(),
                 _hotkeys: hotkeys,
             }))
         }),

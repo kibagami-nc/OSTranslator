@@ -58,6 +58,40 @@ jobs:
           ./target/release/ostranslator --image ci-sample.png --engine debug --target fr | tee out.txt
           grep -q "\[fr\] Settings" out.txt
 
+      - name: Test du mode direct par rejeu (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'EOF'
+          from PIL import Image, ImageDraw, ImageFont
+          import os
+          os.makedirs("replay", exist_ok=True)
+          f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
+          lines = ["Settings have been saved.", "Your download will start shortly.",
+                   "Press any key to continue.", "Connection lost, retrying soon."]
+          def page(off, repl=None, drop=None):
+              img = Image.new("RGB", (1600, 900), (248, 248, 248))
+              d = ImageDraw.Draw(img)
+              for i, t in enumerate(lines):
+                  if i == drop:
+                      continue
+                  if repl and repl[0] == i:
+                      t = repl[1]
+                  d.text((120, 200 + i * 130 - off), t, font=f, fill=(25, 25, 25))
+              return img
+          page(0).save("replay/01.png")
+          page(90).save("replay/02.png")
+          page(90, repl=(1, "The update has been installed.")).save("replay/03.png")
+          page(90, repl=(1, "The update has been installed."), drop=3).save("replay/04.png")
+          EOF
+          ./target/release/ostranslator --replay replay --engine debug --target fr | tee replay.txt
+          # Défilement : les blocs suivent sans OCR, en gardant leur identifiant.
+          grep -A4 "^\[02.png\] suivi" replay.txt | grep -q "#2 \[12[0-9],11[0-9] .*Settings"
+          # Texte modifié : seule sa zone est relue (pas tout l'écran).
+          grep "^\[03.png\] ocr" replay.txt | grep -qv "0,0 1600x900"
+          grep -A4 "^\[03.png\] ocr" replay.txt | grep -q "The update has been installed"
+          # Texte effacé : retiré.
+          if grep -A3 "^\[04.png\] ocr" replay.txt | grep -q "Connection lost"; then exit 1; fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: ostranslator-${{ runner.os }}

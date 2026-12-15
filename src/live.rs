@@ -1,0 +1,687 @@
+//! Mode direct : capture continue (≈15 fps), suivi des traductions quand le texte bouge,
+//! et OCR des seules zones modifiées dans un thread séparé.
+//!
+//! ```text
+//!  capture ──► Gray réduit ──► suivi des blocs (défilement) ──► overlay (immédiat)
+//!                  │
+//!                  └─► diff avec la dernière image lue ──► zones sales ──► thread OCR
+//!                                                                     (Tesseract ×N + traduction)
+//! ```
+//!
+//! L'OCR n'est relancé que lorsque l'écran s'est stabilisé (`settle_ms`), ou au plus tard
+//! après `max_wait_ms` s'il bouge en continu. Pendant ce temps, les traductions déjà
+//! affichées suivent le texte grâce à `vision::Template` (mode `exclude` uniquement :
+//! en mode `hide`, les images capturées contiennent l'overlay lui-même).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use image::RgbaImage;
+use xcap::Monitor;
+
+use crate::capture;
+use crate::config::Config;
+use crate::pipeline::{Processor, RenderBlock, Shared};
+use crate::vision::{self, DiffGrid, Gray, Rect, Template, Track};
+
+/// Au-delà de cette fraction de l'écran à relire, une seule passe complète est plus rapide.
+const FULL_PASS_FRACTION: f64 = 0.5;
+/// Pause après une erreur d'OCR ou de traduction avant de réessayer.
+const ERROR_BACKOFF: Duration = Duration::from_secs(3);
+
+pub struct LiveEngine {
+    pub monitor_index: usize,
+    pub processor: Processor,
+    pub shared: Arc<Shared>,
+    pub hide_mode: bool,
+    pub config: Config,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// Rejoue ces images au lieu de capturer l'écran, et écrit les blocs publiés sur stdout.
+    pub replay: Option<Vec<PathBuf>>,
+}
+
+/// Source d'images. Sous Windows, l'enregistreur DXGI de xcap (ne livre une image que si
+/// l'écran change) ; ailleurs, ou en cas d'échec, des captures successives cadencées.
+/// `Replay` rejoue des fichiers image (`--replay`), pour tester sans écran.
+struct Source {
+    kind: Kind,
+    period: Duration,
+    next_at: Instant,
+}
+
+enum Kind {
+    Screen {
+        monitor: Monitor,
+        #[cfg(windows)]
+        recorder: Option<(xcap::VideoRecorder, xcap::FrameReceiver)>,
+    },
+    Replay {
+        files: Vec<PathBuf>,
+        next: usize,
+        current: Option<RgbaImage>,
+    },
+}
+
+impl Source {
+    fn open_screen(index: usize, fps: u32) -> Result<Source> {
+        let (monitor, _) = capture::select_monitor(Some(index))?;
+        #[cfg(windows)]
+        let recorder = {
+            let opts = xcap::VideoRecorderOptions::default().fps(fps.clamp(1, 60));
+            match monitor
+                .video_recorder_with_options(opts)
+                .and_then(|(rec, rx)| rec.start().map(|()| (rec, rx)))
+            {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!("enregistreur vidéo indisponible ({e}), captures successives");
+                    None
+                }
+            }
+        };
+        Ok(Source {
+            kind: Kind::Screen {
+                monitor,
+                #[cfg(windows)]
+                recorder,
+            },
+            period: Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64),
+            next_at: Instant::now(),
+        })
+    }
+
+    fn open_replay(files: Vec<PathBuf>, fps: u32) -> Source {
+        Source {
+            kind: Kind::Replay {
+                files,
+                next: 0,
+                current: None,
+            },
+            period: Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64),
+            next_at: Instant::now(),
+        }
+    }
+
+    /// Image suivante, ou `None` si rien de neuf pendant une période.
+    /// En rejeu, on ne passe au fichier suivant que lorsque le moteur est au repos (`idle`).
+    fn next_frame(&mut self, idle: bool) -> Result<Option<(RgbaImage, Option<String>)>> {
+        #[cfg(windows)]
+        if let Kind::Screen {
+            recorder: recorder @ Some(_),
+            monitor,
+        } = &mut self.kind
+        {
+            use std::sync::mpsc::RecvTimeoutError;
+            let rx = &recorder.as_ref().expect("motif Some").1;
+            match rx.recv_timeout(self.period) {
+                Ok(frame) => {
+                    let (w, h) = (frame.width, frame.height);
+                    if let Some(img) = RgbaImage::from_raw(w, h, frame.raw) {
+                        return Ok(Some((img, None)));
+                    }
+                    // Image HDR (pas de RGBA 8 bits) : capture classique.
+                    let img = monitor.capture_image().context("capture impossible")?;
+                    return Ok(Some((img, None)));
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracing::warn!("enregistreur vidéo arrêté, passage aux captures successives");
+                    *recorder = None;
+                }
+            }
+        }
+        let now = Instant::now();
+        if self.next_at > now {
+            std::thread::sleep(self.next_at - now);
+        }
+        self.next_at = (self.next_at + self.period).max(Instant::now());
+        match &mut self.kind {
+            Kind::Screen { monitor, .. } => monitor
+                .capture_image()
+                .context("capture impossible")
+                .map(|img| Some((img, None))),
+            Kind::Replay {
+                files,
+                next,
+                current,
+            } => {
+                if idle && *next < files.len() {
+                    let path = &files[*next];
+                    let img = image::open(path)
+                        .with_context(|| format!("lecture de {}", path.display()))?
+                        .to_rgba8();
+                    *current = Some(img);
+                    *next += 1;
+                    let label = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    return Ok(current.clone().map(|i| (i, label)));
+                }
+                Ok(current.clone().map(|i| (i, None)))
+            }
+        }
+    }
+
+    fn finished(&self) -> bool {
+        matches!(&self.kind, Kind::Replay { files, next, .. } if *next >= files.len())
+    }
+
+    fn capture_now(&self) -> Result<RgbaImage> {
+        match &self.kind {
+            Kind::Screen { monitor, .. } => monitor.capture_image().context("capture impossible"),
+            Kind::Replay { current, .. } => current.clone().context("aucune image rejouée"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Kind::Screen {
+            recorder: Some((rec, _)),
+            ..
+        } = &self.kind
+        {
+            let _ = rec.stop();
+        }
+    }
+}
+
+/// Bloc affiché, avec de quoi le suivre.
+struct Tracked {
+    /// Bloc tel que lu par l'OCR (coordonnées au moment de la lecture).
+    block: RenderBlock,
+    template: Option<Template>,
+    /// Décalage actuel depuis la lecture, en pixels physiques.
+    offset: (i32, i32),
+}
+
+impl Tracked {
+    fn rect(&self) -> Rect {
+        Rect::new(
+            self.block.x as i32 + self.offset.0,
+            self.block.y as i32 + self.offset.1,
+            self.block.w.ceil() as i32,
+            self.block.h.ceil() as i32,
+        )
+    }
+
+    fn render(&self) -> RenderBlock {
+        let mut b = self.block.clone();
+        b.x += self.offset.0 as f32;
+        b.y += self.offset.1 as f32;
+        b
+    }
+}
+
+struct Job {
+    frame: Arc<RgbaImage>,
+    gray: Gray,
+    crops: Vec<Rect>,
+}
+
+struct Done {
+    gray: Gray,
+    crops: Vec<Rect>,
+    result: Result<Vec<RenderBlock>>,
+    elapsed: Duration,
+}
+
+fn spawn_ocr(
+    mut processor: Processor,
+    threads: usize,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> (Sender<Job>, Receiver<Done>) {
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (done_tx, done_rx) = mpsc::channel::<Done>();
+    std::thread::Builder::new()
+        .name("ostranslator-ocr".into())
+        .spawn(move || {
+            for job in job_rx {
+                let started = Instant::now();
+                let result = processor.process_regions(&job.frame, &job.crops, threads);
+                let done = Done {
+                    gray: job.gray,
+                    crops: job.crops,
+                    result,
+                    elapsed: started.elapsed(),
+                };
+                if done_tx.send(done).is_err() {
+                    break;
+                }
+                wake();
+            }
+        })
+        .expect("création du thread OCR");
+    (job_tx, done_rx)
+}
+
+/// État de la boucle de capture.
+struct Engine {
+    monitor_index: usize,
+    shared: Arc<Shared>,
+    hide_mode: bool,
+    cfg: Config,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    tracked: Vec<Tracked>,
+    next_id: u64,
+    /// Dernière image lue par l'OCR (propre : sans l'overlay).
+    reference: Option<Gray>,
+    prev: Option<Gray>,
+    latest: Option<(Arc<RgbaImage>, Gray)>,
+    last_motion: Instant,
+    pending_since: Option<Instant>,
+    last_clean: Instant,
+    busy: bool,
+    retry_at: Option<Instant>,
+    /// Des blocs viennent d'arriver de l'OCR : les recaler sur l'image courante.
+    retrack: bool,
+    replay: bool,
+    /// Rejeu : fichier en cours, pour l'affichage.
+    label: Option<String>,
+}
+
+impl LiveEngine {
+    pub fn spawn(self) -> std::thread::JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("ostranslator-live".into())
+            .spawn(move || self.run())
+            .expect("création du thread de capture")
+    }
+
+    fn run(self) {
+        let threads = match self.config.ocr.threads {
+            0 => std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+                .unwrap_or(2),
+            n => n.clamp(1, 16),
+        };
+        let (job_tx, done_rx) = spawn_ocr(self.processor, threads, self.wake.clone());
+        let now = Instant::now();
+        let mut e = Engine {
+            monitor_index: self.monitor_index,
+            shared: self.shared,
+            hide_mode: self.hide_mode,
+            cfg: self.config,
+            wake: self.wake,
+            tracked: Vec::new(),
+            next_id: 1,
+            reference: None,
+            prev: None,
+            latest: None,
+            last_motion: now,
+            pending_since: None,
+            last_clean: now,
+            busy: false,
+            retry_at: None,
+            retrack: false,
+            replay: self.replay.is_some(),
+            label: None,
+        };
+        let mut source: Option<Source> = self
+            .replay
+            .map(|files| Source::open_replay(files, e.cfg.capture.fps));
+        let mut was_enabled = true;
+
+        while !e.shared.quit.load(Ordering::Relaxed) {
+            // Résultats OCR, même en pause (on les jette alors).
+            loop {
+                match done_rx.try_recv() {
+                    Ok(done) => {
+                        e.busy = false;
+                        if e.shared.enabled.load(Ordering::Relaxed) {
+                            e.apply(done);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+
+            if !e.shared.enabled.load(Ordering::Relaxed) {
+                if was_enabled {
+                    source = None;
+                    e.reset();
+                    e.publish();
+                    was_enabled = false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            was_enabled = true;
+
+            if source.is_none() {
+                match Source::open_screen(e.monitor_index, e.cfg.capture.fps) {
+                    Ok(s) => source = Some(s),
+                    Err(err) => {
+                        e.shared
+                            .set_status(format!("Écran indisponible : {err:#}"), true);
+                        (e.wake)();
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
+            let Some(src) = source.as_mut() else { continue };
+
+            let idle = !e.busy && e.pending_since.is_none() && e.retry_at.is_none();
+            if idle && src.finished() {
+                e.shared.quit.store(true, Ordering::SeqCst);
+                break;
+            }
+            match src.next_frame(idle) {
+                Ok(Some((img, label))) => {
+                    if label.is_some() {
+                        e.label = label;
+                        e.print_replay("image");
+                    }
+                    e.on_frame(img)
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    e.shared.set_status(format!("{err:#}"), true);
+                    (e.wake)();
+                    source = None;
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            }
+
+            if e.should_read()
+                && let Some(job) = e.make_job(src)
+            {
+                e.busy = true;
+                if job_tx.send(job).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Engine {
+    fn reset(&mut self) {
+        self.tracked.clear();
+        self.reference = None;
+        self.prev = None;
+        self.latest = None;
+        self.pending_since = None;
+        self.retry_at = None;
+    }
+
+    fn publish(&self) {
+        self.publish_as("blocs");
+    }
+
+    fn publish_as(&self, event: &str) {
+        let blocks: Vec<RenderBlock> = self.tracked.iter().map(Tracked::render).collect();
+        self.shared.state.lock().unwrap().blocks = blocks;
+        (self.wake)();
+        self.print_replay(event);
+    }
+
+    /// Rejeu : écrit l'état publié, pour vérifier le comportement sans écran.
+    fn print_replay(&self, event: &str) {
+        if !self.replay {
+            return;
+        }
+        let label = self.label.as_deref().unwrap_or("-");
+        println!("[{label}] {event} : {} bloc(s)", self.tracked.len());
+        if event == "image" {
+            return;
+        }
+        for t in &self.tracked {
+            let b = t.render();
+            println!(
+                "  #{} [{:.0},{:.0} {:.0}x{:.0}] {} → {}",
+                b.id, b.x, b.y, b.w, b.h, b.source, b.text
+            );
+        }
+    }
+
+    /// Zones à ignorer dans les comparaisons : en mode `hide`, tout ce que l'overlay dessine.
+    fn mask(&self) -> Vec<Rect> {
+        if self.hide_mode {
+            self.shared
+                .drawn
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.expand(6, 6))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn on_frame(&mut self, img: RgbaImage) {
+        let now = Instant::now();
+        let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
+        let mask = self.mask();
+
+        let moved = match &self.prev {
+            Some(p) => DiffGrid::compute(p, &gray, &mask).is_none_or(|d| d.any()),
+            None => true,
+        };
+        if moved {
+            self.last_motion = now;
+        }
+
+        if (moved || self.retrack) && !self.hide_mode && !self.tracked.is_empty() {
+            self.track(&gray);
+        }
+        self.retrack = false;
+
+        let differs = match &self.reference {
+            Some(r) => DiffGrid::compute(r, &gray, &mask).is_none_or(|d| d.any()),
+            None => true,
+        };
+        if differs {
+            self.pending_since.get_or_insert(now);
+        } else {
+            self.pending_since = None;
+        }
+
+        self.prev = Some(gray.clone());
+        self.latest = Some((Arc::new(img), gray));
+    }
+
+    /// Recale chaque bloc sur sa nouvelle position ; retire ceux dont le texte a disparu.
+    fn track(&mut self, gray: &Gray) {
+        let radius = self.cfg.capture.track_radius as i32;
+        let mut hint: Option<(i32, i32)> = None;
+        let mut changed = false;
+        // Les plus grands blocs d'abord : leur décalage sert d'indice aux suivants.
+        let mut order: Vec<usize> = (0..self.tracked.len()).collect();
+        order.sort_by_key(|&i| {
+            std::cmp::Reverse((self.tracked[i].block.w * self.tracked[i].block.h) as i64)
+        });
+        let mut lost = vec![false; self.tracked.len()];
+        for i in order {
+            let t = &mut self.tracked[i];
+            let Some(tpl) = &t.template else { continue };
+            match tpl.track(gray, t.offset, hint, radius) {
+                Track::At(dx, dy) => {
+                    if (dx, dy) != t.offset {
+                        t.offset = (dx, dy);
+                        hint = Some((dx, dy));
+                        changed = true;
+                    }
+                }
+                Track::Lost => {
+                    lost[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut i = 0;
+            self.tracked.retain(|_| {
+                let keep = !lost[i];
+                i += 1;
+                keep
+            });
+            self.publish_as("suivi");
+        }
+    }
+
+    fn should_read(&mut self) -> bool {
+        let now = Instant::now();
+        if self.busy || self.latest.is_none() {
+            return false;
+        }
+        if self.retry_at.is_some_and(|t| now < t) {
+            return false;
+        }
+        // Mode hide : relecture périodique de ce qui est caché sous les traductions.
+        if self.hide_mode
+            && self.cfg.capture.hide_refresh_ms > 0
+            && !self.tracked.is_empty()
+            && now.duration_since(self.last_clean)
+                >= Duration::from_millis(self.cfg.capture.hide_refresh_ms)
+            && self.pending_since.is_none()
+        {
+            self.pending_since = Some(now - Duration::from_millis(self.cfg.capture.max_wait_ms));
+        }
+        let Some(since) = self.pending_since else {
+            return false;
+        };
+        let settled = now.duration_since(self.last_motion)
+            >= Duration::from_millis(self.cfg.capture.settle_ms);
+        let overdue =
+            now.duration_since(since) >= Duration::from_millis(self.cfg.capture.max_wait_ms);
+        settled || overdue
+    }
+
+    /// Image propre (mode hide : overlay effacé le temps de la capture).
+    fn clean_frame(&mut self, src: &Source) -> Option<(Arc<RgbaImage>, Gray)> {
+        if !self.hide_mode {
+            return self.latest.clone();
+        }
+        let must_hide = !self.shared.drawn.lock().unwrap().is_empty();
+        if must_hide {
+            self.shared
+                .hidden_for_capture
+                .store(true, Ordering::Release);
+            (self.wake)();
+            std::thread::sleep(Duration::from_millis(self.cfg.capture.hide_delay_ms));
+        }
+        let captured = src.capture_now();
+        if must_hide {
+            self.shared
+                .hidden_for_capture
+                .store(false, Ordering::Release);
+            (self.wake)();
+        }
+        self.last_clean = Instant::now();
+        match captured {
+            Ok(img) => {
+                let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
+                Some((Arc::new(img), gray))
+            }
+            Err(e) => {
+                self.shared.set_status(format!("{e:#}"), true);
+                None
+            }
+        }
+    }
+
+    fn make_job(&mut self, src: &Source) -> Option<Job> {
+        self.pending_since = None;
+        let (frame, gray) = self.clean_frame(src)?;
+        let (w, h) = frame.dimensions();
+        let full = Rect::new(0, 0, w as i32, h as i32);
+        let crops = match &self.reference {
+            Some(r) if r.same_geometry(&gray) && r.src == gray.src => {
+                let grid = DiffGrid::compute(r, &gray, &[])?;
+                let regions = grid.regions();
+                if regions.is_empty() {
+                    return None;
+                }
+                let blocks: Vec<Rect> = self.tracked.iter().map(Tracked::rect).collect();
+                let crops = vision::plan_crops(&regions, &blocks, w, h);
+                let area: i64 = crops.iter().map(Rect::area).sum();
+                if area as f64 > full.area() as f64 * FULL_PASS_FRACTION {
+                    vec![full]
+                } else {
+                    crops
+                }
+            }
+            _ => vec![full],
+        };
+        if crops.is_empty() {
+            self.reference = Some(gray);
+            return None;
+        }
+        // La référence avance dès l'envoi : les changements pendant l'OCR relanceront une passe.
+        self.reference = Some(gray.clone());
+        tracing::debug!("OCR de {} zone(s) : {:?}", crops.len(), crops);
+        Some(Job { frame, gray, crops })
+    }
+
+    fn apply(&mut self, done: Done) {
+        let blocks = match done.result {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                self.shared.set_status(format!("{e:#}"), true);
+                // On relira ces zones plus tard.
+                self.reference = None;
+                self.retry_at = Some(Instant::now() + ERROR_BACKOFF);
+                (self.wake)();
+                return;
+            }
+        };
+        self.retry_at = None;
+        self.shared.clear_error();
+        tracing::debug!("{} bloc(s) en {:?}", blocks.len(), done.elapsed);
+
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for t in self.tracked.drain(..) {
+            if done.crops.iter().any(|c| c.intersects(&t.rect())) {
+                removed.push(t);
+            } else {
+                kept.push(t);
+            }
+        }
+        self.tracked = kept;
+
+        for mut b in blocks {
+            let rect = Rect::new(b.x as i32, b.y as i32, b.w.ceil() as i32, b.h.ceil() as i32);
+            // Même texte au même endroit qu'avant : on garde l'identifiant (pas de clignotement).
+            let reuse = removed.iter().position(|old| {
+                let o = old.rect();
+                old.block.source == b.source
+                    && (o.x - rect.x).abs() <= o.h.max(rect.h) * 2
+                    && (o.y - rect.y).abs() <= o.h.max(rect.h) * 2
+            });
+            b.id = match reuse {
+                Some(i) => removed.swap_remove(i).block.id,
+                None => {
+                    self.next_id += 1;
+                    self.next_id
+                }
+            };
+            let template = Template::capture(&done.gray, &rect);
+            self.tracked.push(Tracked {
+                block: b,
+                template,
+                offset: (0, 0),
+            });
+        }
+        self.retrack = true;
+        let zones: Vec<String> = done
+            .crops
+            .iter()
+            .map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h))
+            .collect();
+        self.publish_as(&format!(
+            "ocr [{}] en {:?}",
+            zones.join(" | "),
+            done.elapsed
+        ));
+    }
+}

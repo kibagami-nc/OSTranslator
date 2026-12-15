@@ -78,6 +78,8 @@ pub struct OcrConfig {
     pub min_confidence: f32,
     /// Agrandit l'image avant l'OCR (2.0 aide pour le petit texte, mais coûte plus de CPU).
     pub upscale: f32,
+    /// Processus Tesseract lancés en parallèle sur les zones modifiées (0 = automatique).
+    pub threads: usize,
 }
 
 impl Default for OcrConfig {
@@ -88,6 +90,7 @@ impl Default for OcrConfig {
             psm: 3,
             min_confidence: 45.0,
             upscale: 1.0,
+            threads: 0,
         }
     }
 }
@@ -108,6 +111,20 @@ pub enum CaptureMode {
 pub struct CaptureConfig {
     /// Index de l'écran (voir `--list-monitors`). Par défaut : écran principal.
     pub monitor: Option<usize>,
+    /// Mode direct : capture continue, suivi des blocs et OCR des seules zones modifiées.
+    /// `false` : ancien mode, une passe complète toutes les `interval_ms`.
+    pub live: bool,
+    /// Images capturées par seconde en mode direct.
+    pub fps: u32,
+    /// L'écran doit rester immobile ce temps avant de relancer l'OCR (évite de lire en plein défilement).
+    pub settle_ms: u64,
+    /// Si l'écran ne se stabilise jamais (vidéo, animation), OCR forcé après ce délai.
+    pub max_wait_ms: u64,
+    /// Distance maximale (pixels) à laquelle un bloc est recherché d'une image à l'autre.
+    pub track_radius: u32,
+    /// Mode `hide` uniquement : relecture périodique sous les traductions (0 = jamais).
+    pub hide_refresh_ms: u64,
+    /// Intervalle du mode non direct.
     pub interval_ms: u64,
     /// Fraction minimale de pixels échantillonnés qui doivent changer pour relancer l'OCR.
     pub change_threshold: f32,
@@ -120,6 +137,12 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             monitor: None,
+            live: true,
+            fps: 15,
+            settle_ms: 150,
+            max_wait_ms: 800,
+            track_radius: 240,
+            hide_refresh_ms: 2500,
             interval_ms: 1000,
             change_threshold: 0.003,
             mode: CaptureMode::Auto,
@@ -140,6 +163,8 @@ pub struct OverlayConfig {
     /// Linux : ouvre l'overlay via X11/XWayland même sous Wayland
     /// (Wayland natif ne permet ni de positionner la fenêtre ni de la garder au premier plan).
     pub force_x11: bool,
+    /// Glissement et fondu des traductions (sinon affichage instantané).
+    pub animate: bool,
 }
 
 impl Default for OverlayConfig {
@@ -151,6 +176,7 @@ impl Default for OverlayConfig {
             hotkey_quit: "Ctrl+Alt+Q".into(),
             start_enabled: true,
             force_x11: true,
+            animate: true,
         }
     }
 }
@@ -205,6 +231,14 @@ mod tests {
         assert_eq!(parsed.capture.interval_ms, def.capture.interval_ms);
         assert_eq!(parsed.capture.mode, def.capture.mode);
         assert_eq!(parsed.overlay.hotkey_toggle, def.overlay.hotkey_toggle);
+        assert_eq!(parsed.overlay.animate, def.overlay.animate);
+        assert_eq!(parsed.capture.live, def.capture.live);
+        assert_eq!(parsed.capture.fps, def.capture.fps);
+        assert_eq!(parsed.capture.settle_ms, def.capture.settle_ms);
+        assert_eq!(parsed.capture.max_wait_ms, def.capture.max_wait_ms);
+        assert_eq!(parsed.capture.track_radius, def.capture.track_radius);
+        assert_eq!(parsed.capture.hide_refresh_ms, def.capture.hide_refresh_ms);
+        assert_eq!(parsed.ocr.threads, def.ocr.threads);
     }
 
     #[test]

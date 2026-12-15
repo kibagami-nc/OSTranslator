@@ -23,10 +23,24 @@ psm = 3
 min_confidence = 45.0
 # Agrandissement avant OCR : 2.0 aide pour le petit texte (plus lent).
 upscale = 1.0
+# Processus Tesseract en parallèle sur les zones modifiées (0 = automatique).
+threads = 0
 
 [capture]
 # Index de l'écran (ostranslator --list-monitors). Par défaut : écran principal.
 # monitor = 0
+# Mode direct : capture continue, les traductions suivent le défilement et seules
+# les zones modifiées sont relues. false = une passe complète toutes les interval_ms.
+live = true
+fps = 15
+# Temps d'immobilité avant de relire l'écran, et délai maximal si l'écran bouge sans arrêt.
+settle_ms = 150
+max_wait_ms = 800
+# Distance maximale (pixels) parcourue par un texte entre deux images pour être suivi.
+track_radius = 240
+# Mode hide : relecture périodique du texte caché sous les traductions (0 = jamais).
+hide_refresh_ms = 2500
+# Mode non direct uniquement.
 interval_ms = 1000
 # Fraction de pixels échantillonnés qui doivent changer pour relancer l'OCR.
 change_threshold = 0.003
@@ -45,3 +59,5 @@ hotkey_quit = "Ctrl+Alt+Q"
 start_enabled = true
 # Linux : ouvrir l'overlay via X11/XWayland même sous Wayland (recommandé).
 force_x11 = true
+# Glissement et fondu des traductions.
+animate = true

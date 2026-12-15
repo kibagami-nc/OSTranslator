@@ -1,0 +1,32 @@
+[package]
+name = "ostranslator"
+version = "0.1.0"
+edition = "2024"
+description = "Traduit le texte affiché à l'écran via un overlay transparent (Linux et Windows)"
+license = "Apache-2.0"
+repository = "https://github.com/kibagami-nc/OSTranslator"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "system_fonts"] }
+global-hotkey = "0.11.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+raw-window-handle = "0.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+winit = { version = "0.30.13", default-features = false, features = ["x11"] }
+xcap = "0.10.1"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }

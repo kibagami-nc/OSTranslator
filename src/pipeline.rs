@@ -1,0 +1,312 @@
+//! Boucle de fond : capture → détection de changement → OCR → traduction → overlay.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use image::RgbaImage;
+use xcap::Monitor;
+
+use crate::capture::{self, ChangeDetector};
+use crate::config::Config;
+use crate::ocr::{Tesseract, TextBlock};
+use crate::translate::CachedTranslator;
+
+/// Bloc traduit prêt à afficher. Coordonnées en pixels physiques, relatives à l'écran capturé.
+#[derive(Debug, Clone)]
+pub struct RenderBlock {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub line_height: f32,
+    pub source: String,
+    pub text: String,
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct Status {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+#[derive(Default)]
+pub struct OverlayState {
+    pub blocks: Vec<RenderBlock>,
+    pub status: Option<Status>,
+}
+
+/// État partagé entre la boucle de fond et la fenêtre.
+pub struct Shared {
+    pub enabled: AtomicBool,
+    /// Mode `hide` : la fenêtre ne dessine rien tant que ce drapeau est levé.
+    pub hidden_for_capture: AtomicBool,
+    pub quit: AtomicBool,
+    pub state: Mutex<OverlayState>,
+}
+
+impl Shared {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            hidden_for_capture: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            state: Mutex::new(OverlayState::default()),
+        }
+    }
+
+    pub fn set_status(&self, text: impl Into<String>, error: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.status = Some(Status {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn clear_error(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.status.as_ref().is_some_and(|s| s.error) {
+            st.status = None;
+        }
+    }
+}
+
+/// OCR + traduction d'une image. Utilisé par la boucle et par `--once` / `--image`.
+pub struct Processor {
+    pub ocr: Tesseract,
+    pub translator: CachedTranslator,
+}
+
+impl Processor {
+    pub fn process(&mut self, img: &RgbaImage) -> Result<Vec<RenderBlock>> {
+        let blocks = self.ocr.recognize(img)?;
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let texts: Vec<String> = blocks.iter().map(|b| b.text.clone()).collect();
+        let translated = self.translator.translate(&texts)?;
+        Ok(blocks
+            .iter()
+            .zip(translated)
+            .map(|(b, text)| {
+                let bg = border_color(img, b);
+                RenderBlock {
+                    x: b.x,
+                    y: b.y,
+                    w: b.w,
+                    h: b.h,
+                    line_height: b.line_height,
+                    source: b.text.clone(),
+                    text,
+                    bg,
+                    fg: contrast(bg),
+                }
+            })
+            .collect())
+    }
+}
+
+/// Couleur moyenne autour du bloc : le fond de la traduction se fond dans l'interface.
+pub fn border_color(img: &RgbaImage, b: &TextBlock) -> [u8; 3] {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return [0, 0, 0];
+    }
+    let pad = 3.0;
+    let x0 = (b.x - pad).max(0.0) as u32;
+    let y0 = (b.y - pad).max(0.0) as u32;
+    let x1 = ((b.x + b.w + pad) as u32).min(w - 1);
+    let y1 = ((b.y + b.h + pad) as u32).min(h - 1);
+    let mut sum = [0u64; 3];
+    let mut n = 0u64;
+    let mut add = |x: u32, y: u32| {
+        let p = img.get_pixel(x, y).0;
+        sum[0] += p[0] as u64;
+        sum[1] += p[1] as u64;
+        sum[2] += p[2] as u64;
+        n += 1;
+    };
+    let step = 2;
+    for x in (x0..=x1).step_by(step) {
+        add(x, y0);
+        add(x, y1);
+    }
+    for y in (y0..=y1).step_by(step) {
+        add(x0, y);
+        add(x1, y);
+    }
+    if n == 0 {
+        return [0, 0, 0];
+    }
+    [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+}
+
+pub fn contrast(bg: [u8; 3]) -> [u8; 3] {
+    let lum = (bg[0] as u32 * 299 + bg[1] as u32 * 587 + bg[2] as u32 * 114) / 1000;
+    if lum > 140 {
+        [18, 18, 18]
+    } else {
+        [242, 242, 242]
+    }
+}
+
+pub struct Worker {
+    /// Index de l'écran. Le `Monitor` est ouvert dans le thread de capture :
+    /// sous Windows il contient un `HMONITOR`, qui ne peut pas changer de thread.
+    pub monitor_index: usize,
+    pub processor: Processor,
+    pub shared: Arc<Shared>,
+    pub hide_mode: bool,
+    pub config: Config,
+    /// Réveille la fenêtre (egui `request_repaint`).
+    pub wake: Box<dyn Fn() + Send>,
+}
+
+impl Worker {
+    pub fn spawn(self) -> std::thread::JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("ostranslator-pipeline".into())
+            .spawn(move || self.run())
+            .expect("création du thread de capture")
+    }
+
+    fn run(mut self) {
+        let interval = Duration::from_millis(self.config.capture.interval_ms.max(100));
+        let hide_delay = Duration::from_millis(self.config.capture.hide_delay_ms);
+        let mut detector = ChangeDetector::new(self.config.capture.change_threshold);
+        let mut was_enabled = true;
+        let mut monitor: Option<Monitor> = None;
+
+        while !self.shared.quit.load(Ordering::Relaxed) {
+            if !self.shared.enabled.load(Ordering::Relaxed) {
+                if was_enabled {
+                    self.shared.state.lock().unwrap().blocks.clear();
+                    (self.wake)();
+                    detector = ChangeDetector::new(self.config.capture.change_threshold);
+                    was_enabled = false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            was_enabled = true;
+            let started = Instant::now();
+
+            if monitor.is_none() {
+                match capture::select_monitor(Some(self.monitor_index)) {
+                    Ok((m, _)) => monitor = Some(m),
+                    Err(e) => {
+                        self.shared
+                            .set_status(format!("Écran indisponible : {e:#}"), true);
+                        (self.wake)();
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
+            let Some(mon) = monitor.as_ref() else {
+                continue;
+            };
+
+            // Mode hide : on efface l'overlay le temps de la capture (inutile s'il est vide).
+            let must_hide = self.hide_mode && !self.shared.state.lock().unwrap().blocks.is_empty();
+            if must_hide {
+                self.shared
+                    .hidden_for_capture
+                    .store(true, Ordering::Release);
+                (self.wake)();
+                std::thread::sleep(hide_delay);
+            }
+            let captured = mon.capture_image();
+            if must_hide {
+                self.shared
+                    .hidden_for_capture
+                    .store(false, Ordering::Release);
+                (self.wake)();
+            }
+
+            match captured {
+                Err(e) => {
+                    self.shared
+                        .set_status(format!("Capture impossible : {e}"), true);
+                    (self.wake)();
+                }
+                Ok(img) => {
+                    if detector.changed(&img) && self.shared.enabled.load(Ordering::Relaxed) {
+                        match self.processor.process(&img) {
+                            Ok(blocks) => {
+                                tracing::debug!(
+                                    "{} bloc(s) traduit(s) en {:?}",
+                                    blocks.len(),
+                                    started.elapsed()
+                                );
+                                self.shared.state.lock().unwrap().blocks = blocks;
+                                self.shared.clear_error();
+                            }
+                            Err(e) => {
+                                tracing::warn!("{e:#}");
+                                self.shared.set_status(format!("{e:#}"), true);
+                            }
+                        }
+                        (self.wake)();
+                    }
+                }
+            }
+
+            if let Some(rest) = interval.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn border_color_samples_surroundings() {
+        let mut img = RgbaImage::from_pixel(200, 100, Rgba([250, 250, 250, 255]));
+        for y in 40..60 {
+            for x in 50..150 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let b = TextBlock {
+            text: "x".into(),
+            x: 50.0,
+            y: 40.0,
+            w: 100.0,
+            h: 20.0,
+            lines: 1,
+            line_height: 20.0,
+        };
+        let c = border_color(&img, &b);
+        assert!(
+            c.iter().all(|v| *v > 240),
+            "fond attendu clair, obtenu {c:?}"
+        );
+        assert_eq!(contrast(c), [18, 18, 18]);
+    }
+
+    #[test]
+    fn border_color_clamps_at_image_edges() {
+        let img = RgbaImage::from_pixel(10, 10, Rgba([10, 20, 30, 255]));
+        let b = TextBlock {
+            text: "x".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 50.0,
+            lines: 1,
+            line_height: 10.0,
+        };
+        assert_eq!(border_color(&img, &b), [10, 20, 30]);
+        assert_eq!(contrast([10, 20, 30]), [242, 242, 242]);
+    }
+}

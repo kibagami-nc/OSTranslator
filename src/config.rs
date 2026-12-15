@@ -1,0 +1,222 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Configuration exemple, embarquée dans le binaire (`--init-config`).
+pub const EXAMPLE_CONFIG: &str = include_str!("../config.example.toml");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub translate: TranslateConfig,
+    pub ocr: OcrConfig,
+    pub capture: CaptureConfig,
+    pub overlay: OverlayConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Deepl,
+    Libretranslate,
+    /// Ne traduit pas : préfixe le texte avec la langue cible. Utile pour tester sans clé API.
+    Debug,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    pub engine: Engine,
+    /// Code ISO 639-1 (`en`, `fr`, `zh`...) ou `auto`.
+    pub source_lang: String,
+    pub target_lang: String,
+    /// Clé API. Sinon variables d'environnement `OSTRANSLATOR_API_KEY`, `DEEPL_API_KEY`.
+    pub api_key: Option<String>,
+    /// URL du serveur (LibreTranslate uniquement).
+    pub url: Option<String>,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            engine: Engine::Deepl,
+            source_lang: "auto".into(),
+            target_lang: "fr".into(),
+            api_key: None,
+            url: None,
+        }
+    }
+}
+
+impl TranslateConfig {
+    pub fn resolved_api_key(&self) -> Option<String> {
+        let from_cfg = self.api_key.clone().filter(|k| !k.trim().is_empty());
+        from_cfg
+            .or_else(|| env_nonempty("OSTRANSLATOR_API_KEY"))
+            .or_else(|| match self.engine {
+                Engine::Deepl => env_nonempty("DEEPL_API_KEY"),
+                Engine::Libretranslate => env_nonempty("LIBRETRANSLATE_API_KEY"),
+                Engine::Debug => None,
+            })
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    /// Langues Tesseract (`eng`, `fra`, `eng+fra`, `chi_sim`...). Par défaut : déduit de `source_lang`.
+    pub languages: Option<String>,
+    pub tesseract_path: String,
+    /// Mode de segmentation de page Tesseract (3 = auto, 11 = texte épars).
+    pub psm: u8,
+    /// Mots sous ce seuil de confiance (0-100) ignorés.
+    pub min_confidence: f32,
+    /// Agrandit l'image avant l'OCR (2.0 aide pour le petit texte, mais coûte plus de CPU).
+    pub upscale: f32,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            languages: None,
+            tesseract_path: "tesseract".into(),
+            psm: 3,
+            min_confidence: 45.0,
+            upscale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// `exclude` si l'OS le permet (Windows), sinon `hide`.
+    Auto,
+    /// L'overlay est exclu de la capture par l'OS (Windows 10 2004+).
+    Exclude,
+    /// L'overlay est effacé quelques ms avant chaque capture (Linux, ou Windows ancien).
+    Hide,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureConfig {
+    /// Index de l'écran (voir `--list-monitors`). Par défaut : écran principal.
+    pub monitor: Option<usize>,
+    pub interval_ms: u64,
+    /// Fraction minimale de pixels échantillonnés qui doivent changer pour relancer l'OCR.
+    pub change_threshold: f32,
+    pub mode: CaptureMode,
+    /// Délai entre l'effacement de l'overlay et la capture (mode `hide`).
+    pub hide_delay_ms: u64,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            monitor: None,
+            interval_ms: 1000,
+            change_threshold: 0.003,
+            mode: CaptureMode::Auto,
+            hide_delay_ms: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    /// Opacité du fond des blocs traduits (0.0 - 1.0).
+    pub background_opacity: f32,
+    pub font_scale: f32,
+    pub hotkey_toggle: String,
+    pub hotkey_quit: String,
+    pub start_enabled: bool,
+    /// Linux : ouvre l'overlay via X11/XWayland même sous Wayland
+    /// (Wayland natif ne permet ni de positionner la fenêtre ni de la garder au premier plan).
+    pub force_x11: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            background_opacity: 1.0,
+            font_scale: 1.0,
+            hotkey_toggle: "Ctrl+Alt+T".into(),
+            hotkey_quit: "Ctrl+Alt+Q".into(),
+            start_enabled: true,
+            force_x11: true,
+        }
+    }
+}
+
+pub fn default_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("ostranslator").join("config.toml"))
+}
+
+/// Charge la config. Un chemin explicite doit exister ; le chemin par défaut est optionnel.
+pub fn load(explicit: Option<&Path>) -> Result<Config> {
+    let (path, required) = match explicit {
+        Some(p) => (Some(p.to_path_buf()), true),
+        None => (default_path(), false),
+    };
+    let Some(path) = path else {
+        return Ok(Config::default());
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            toml::from_str(&text).with_context(|| format!("config invalide : {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Ok(Config::default()),
+        Err(e) => Err(e).with_context(|| format!("lecture impossible : {}", path.display())),
+    }
+}
+
+/// Écrit la config exemple sans écraser un fichier existant.
+pub fn write_example(path: &Path) -> Result<()> {
+    if path.exists() {
+        anyhow::bail!("{} existe déjà", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, EXAMPLE_CONFIG)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses_and_matches_defaults() {
+        let parsed: Config = toml::from_str(EXAMPLE_CONFIG).expect("config.example.toml invalide");
+        let def = Config::default();
+        assert_eq!(parsed.translate.engine, def.translate.engine);
+        assert_eq!(parsed.translate.target_lang, def.translate.target_lang);
+        assert_eq!(parsed.ocr.psm, def.ocr.psm);
+        assert_eq!(parsed.ocr.upscale, def.ocr.upscale);
+        assert_eq!(parsed.overlay.force_x11, def.overlay.force_x11);
+        assert_eq!(parsed.capture.interval_ms, def.capture.interval_ms);
+        assert_eq!(parsed.capture.mode, def.capture.mode);
+        assert_eq!(parsed.overlay.hotkey_toggle, def.overlay.hotkey_toggle);
+    }
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let cfg: Config = toml::from_str("[translate]\ntarget_lang = \"en\"\n").unwrap();
+        assert_eq!(cfg.translate.target_lang, "en");
+        assert_eq!(cfg.capture.interval_ms, 1000);
+    }
+
+    #[test]
+    fn engine_names_are_lowercase() {
+        let cfg: Config = toml::from_str("[translate]\nengine = \"libretranslate\"\n").unwrap();
+        assert_eq!(cfg.translate.engine, Engine::Libretranslate);
+    }
+}

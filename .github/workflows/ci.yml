@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Dépendances système (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev \
+            libxcb1-dev libxkbcommon-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev \
+            tesseract-ocr tesseract-ocr-eng python3-pil fonts-dejavu-core
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Test OCR de bout en bout (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'EOF'
+          from PIL import Image, ImageDraw, ImageFont
+          f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
+          img = Image.new("RGB", (900, 200), (250, 250, 250))
+          ImageDraw.Draw(img).text((40, 60), "Settings have been saved.", font=f, fill=(20, 20, 20))
+          img.save("ci-sample.png")
+          EOF
+          ./target/release/ostranslator --image ci-sample.png --engine debug --target fr | tee out.txt
+          grep -q "\[fr\] Settings" out.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ostranslator-${{ runner.os }}
+          path: |
+            target/release/ostranslator
+            target/release/ostranslator.exe
+            config.example.toml
+          if-no-files-found: error

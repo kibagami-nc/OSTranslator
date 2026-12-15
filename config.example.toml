@@ -1,0 +1,47 @@
+# OSTranslator - configuration
+# Linux   : ~/.config/ostranslator/config.toml
+# Windows : %APPDATA%\ostranslator\config.toml
+
+[translate]
+# deepl | libretranslate | debug
+engine = "deepl"
+# Codes ISO 639-1 (en, fr, zh, ja...). source_lang accepte aussi "auto".
+source_lang = "auto"
+target_lang = "fr"
+# Clé API (ou variable d'environnement OSTRANSLATOR_API_KEY / DEEPL_API_KEY).
+# api_key = ""
+# Serveur LibreTranslate (engine = "libretranslate").
+# url = "http://localhost:5000"
+
+[ocr]
+# Langues Tesseract du texte à lire (ex: "eng", "eng+fra", "chi_sim", "jpn").
+# Par défaut : déduit de source_lang, "eng" si source_lang = "auto".
+# languages = "eng"
+tesseract_path = "tesseract"
+# 3 = segmentation auto, 11 = texte épars (interfaces, jeux).
+psm = 3
+min_confidence = 45.0
+# Agrandissement avant OCR : 2.0 aide pour le petit texte (plus lent).
+upscale = 1.0
+
+[capture]
+# Index de l'écran (ostranslator --list-monitors). Par défaut : écran principal.
+# monitor = 0
+interval_ms = 1000
+# Fraction de pixels échantillonnés qui doivent changer pour relancer l'OCR.
+change_threshold = 0.003
+# auto | exclude | hide
+#   exclude : l'OS exclut l'overlay de la capture (Windows 10 2004+)
+#   hide    : l'overlay est effacé juste avant chaque capture (Linux)
+mode = "auto"
+hide_delay_ms = 120
+
+[overlay]
+# Opacité du fond des traductions (< 1.0 laisse deviner le texte d'origine).
+background_opacity = 1.0
+font_scale = 1.0
+hotkey_toggle = "Ctrl+Alt+T"
+hotkey_quit = "Ctrl+Alt+Q"
+start_enabled = true
+# Linux : ouvrir l'overlay via X11/XWayland même sous Wayland (recommandé).
+force_x11 = true

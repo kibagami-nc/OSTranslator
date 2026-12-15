@@ -1,0 +1,266 @@
+//! Fenêtre transparente, sans bordure, toujours au premier plan, qui laisse passer les clics.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, Vec2};
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+
+use crate::capture::MonitorInfo;
+use crate::config::{CaptureMode, Config, OverlayConfig};
+use crate::pipeline::{Processor, RenderBlock, Shared, Worker};
+use crate::platform;
+
+const STATUS_SECS: f32 = 5.0;
+const MIN_FONT: f32 = 8.0;
+
+pub struct OverlayApp {
+    shared: Arc<Shared>,
+    bg_alpha: u8,
+    font_scale: f32,
+    _hotkeys: Option<GlobalHotKeyManager>,
+}
+
+impl eframe::App for OverlayApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.shared.quit.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.shared.hidden_for_capture.load(Ordering::Acquire) {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let screen = ui.max_rect();
+        let ppp = ctx.pixels_per_point();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("ostranslator"),
+        ));
+
+        let st = self.shared.state.lock().unwrap();
+        for b in &st.blocks {
+            draw_block(&painter, b, ppp, self.font_scale, self.bg_alpha);
+        }
+
+        if let Some(s) = &st.status {
+            let age = s.at.elapsed().as_secs_f32();
+            if s.error || age < STATUS_SECS {
+                let color = if s.error {
+                    Color32::from_rgb(255, 140, 130)
+                } else {
+                    Color32::from_gray(235)
+                };
+                let galley =
+                    painter.layout(s.text.clone(), FontId::proportional(13.0), color, 520.0);
+                let pos = screen.right_bottom() - galley.size() - Vec2::splat(18.0);
+                painter.rect_filled(
+                    Rect::from_min_size(pos, galley.size()).expand(7.0),
+                    6.0,
+                    Color32::from_black_alpha(210),
+                );
+                painter.galley(pos, galley, color);
+                if !s.error {
+                    ctx.request_repaint_after(Duration::from_secs_f32(STATUS_SECS - age + 0.05));
+                }
+            }
+        }
+    }
+}
+
+/// Dessine une traduction par-dessus le texte d'origine, en réduisant la police si elle déborde.
+fn draw_block(painter: &egui::Painter, b: &RenderBlock, ppp: f32, scale: f32, bg_alpha: u8) {
+    let rect = Rect::from_min_size(
+        Pos2::new(b.x / ppp, b.y / ppp),
+        Vec2::new(b.w / ppp, b.h / ppp),
+    );
+    let fg = Color32::from_rgb(b.fg[0], b.fg[1], b.fg[2]);
+    let wrap = rect.width().max(40.0);
+    let mut size = (b.line_height / ppp * 0.85 * scale).clamp(MIN_FONT, 96.0);
+    let mut galley = painter.layout(b.text.clone(), FontId::proportional(size), fg, wrap);
+    for _ in 0..8 {
+        if galley.size().y <= rect.height() * 1.15 || size <= MIN_FONT {
+            break;
+        }
+        size = (size * 0.88).max(MIN_FONT);
+        galley = painter.layout(b.text.clone(), FontId::proportional(size), fg, wrap);
+    }
+    let bg = Color32::from_rgba_unmultiplied(b.bg[0], b.bg[1], b.bg[2], bg_alpha);
+    let backdrop = Rect::from_min_size(rect.min, galley.size().max(rect.size())).expand(2.0);
+    painter.rect_filled(backdrop, 3.0, bg);
+    painter.galley(rect.min, galley, fg);
+}
+
+fn setup_hotkeys(
+    cfg: &OverlayConfig,
+    shared: Arc<Shared>,
+    ctx: egui::Context,
+) -> Result<GlobalHotKeyManager> {
+    let toggle: HotKey = cfg
+        .hotkey_toggle
+        .parse()
+        .with_context(|| format!("raccourci invalide : {}", cfg.hotkey_toggle))?;
+    let quit: HotKey = cfg
+        .hotkey_quit
+        .parse()
+        .with_context(|| format!("raccourci invalide : {}", cfg.hotkey_quit))?;
+    let manager = GlobalHotKeyManager::new().context("gestionnaire de raccourcis")?;
+    manager
+        .register(toggle)
+        .with_context(|| format!("{} déjà utilisé ?", cfg.hotkey_toggle))?;
+    manager
+        .register(quit)
+        .with_context(|| format!("{} déjà utilisé ?", cfg.hotkey_quit))?;
+
+    let (toggle_id, quit_id) = (toggle.id(), quit.id());
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+        if ev.state() != HotKeyState::Pressed {
+            return;
+        }
+        if ev.id() == toggle_id {
+            let enabled = !shared.enabled.fetch_xor(true, Ordering::SeqCst);
+            shared.set_status(
+                if enabled {
+                    "Traduction activée"
+                } else {
+                    "Traduction en pause"
+                },
+                false,
+            );
+        } else if ev.id() == quit_id {
+            shared.quit.store(true, Ordering::SeqCst);
+        }
+        ctx.request_repaint();
+    }));
+    Ok(manager)
+}
+
+pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
+    let shared = Arc::new(Shared::new(cfg.overlay.start_enabled));
+    let scale = if info.scale_factor > 0.0 {
+        info.scale_factor
+    } else {
+        1.0
+    };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("OSTranslator")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_mouse_passthrough(true)
+        .with_taskbar(false)
+        .with_active(false)
+        .with_resizable(false)
+        .with_position([info.x as f32 / scale, info.y as f32 / scale])
+        .with_inner_size([info.width as f32 / scale, info.height as f32 / scale]);
+
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    if cfg.overlay.force_x11 && std::env::var_os("DISPLAY").is_some() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
+
+    let worker_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let worker_slot = worker_handle.clone();
+    let shared_app = shared.clone();
+
+    eframe::run_native(
+        "OSTranslator",
+        options,
+        Box::new(move |cc| {
+            // Placement exact en pixels physiques (les tailles egui sont logiques).
+            if let Some(window) = cc.winit_window() {
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(info.x, info.y));
+                let _ = window
+                    .request_inner_size(winit::dpi::PhysicalSize::new(info.width, info.height));
+            }
+
+            let excluded = platform::prepare_overlay(cc).unwrap_or_else(|e| {
+                tracing::warn!("préparation de la fenêtre : {e:#}");
+                false
+            });
+            let hide_mode = match cfg.capture.mode {
+                CaptureMode::Auto => !excluded,
+                CaptureMode::Hide => true,
+                CaptureMode::Exclude => {
+                    if !excluded {
+                        tracing::warn!(
+                            "mode exclude indisponible sur ce système, passage en mode hide"
+                        );
+                    }
+                    !excluded
+                }
+            };
+            tracing::info!(
+                "écran {} ({}x{} @ {},{}), mode {}",
+                info.index,
+                info.width,
+                info.height,
+                info.x,
+                info.y,
+                if hide_mode { "hide" } else { "exclude" }
+            );
+
+            let hotkeys = match setup_hotkeys(&cfg.overlay, shared_app.clone(), cc.egui_ctx.clone())
+            {
+                Ok(m) => {
+                    shared_app.set_status(
+                        format!(
+                            "OSTranslator : {} pause/reprise, {} quitter",
+                            cfg.overlay.hotkey_toggle, cfg.overlay.hotkey_quit
+                        ),
+                        false,
+                    );
+                    Some(m)
+                }
+                Err(e) => {
+                    tracing::warn!("raccourcis globaux indisponibles : {e:#}");
+                    shared_app.set_status(format!("Raccourcis indisponibles : {e:#}"), false);
+                    None
+                }
+            };
+
+            let ctx = cc.egui_ctx.clone();
+            let worker = Worker {
+                monitor_index: info.index,
+                processor,
+                shared: shared_app.clone(),
+                hide_mode,
+                config: cfg.clone(),
+                wake: Box::new(move || ctx.request_repaint()),
+            };
+            *worker_slot.lock().unwrap() = Some(worker.spawn());
+
+            Ok(Box::new(OverlayApp {
+                shared: shared_app,
+                bg_alpha: (cfg.overlay.background_opacity.clamp(0.0, 1.0) * 255.0) as u8,
+                font_scale: cfg.overlay.font_scale.clamp(0.3, 4.0),
+                _hotkeys: hotkeys,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow!("fenêtre overlay : {e}"))?;
+
+    // La boucle s'arrête à sa prochaine itération ; on n'attend pas un OCR en cours.
+    shared.quit.store(true, Ordering::SeqCst);
+    drop(worker_handle);
+    Ok(())
+}

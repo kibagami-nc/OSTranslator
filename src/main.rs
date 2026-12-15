@@ -1,0 +1,183 @@
+// Pas de console qui s'ouvre avec l'overlay en build release sous Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod capture;
+mod config;
+mod ocr;
+mod overlay;
+mod pipeline;
+mod platform;
+mod translate;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{Config, Engine};
+use crate::pipeline::{Processor, RenderBlock};
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Traduit le texte affiché à l'écran via un overlay transparent"
+)]
+struct Cli {
+    /// Fichier de configuration (défaut : dossier de config de l'OS)
+    #[arg(short, long, value_name = "FICHIER")]
+    config: Option<PathBuf>,
+
+    /// Écrit une configuration exemple puis quitte
+    #[arg(long)]
+    init_config: bool,
+
+    /// Liste les écrans détectés puis quitte
+    #[arg(long)]
+    list_monitors: bool,
+
+    /// Capture l'écran une fois, affiche les traductions dans le terminal et quitte
+    #[arg(long)]
+    once: bool,
+
+    /// Traite une image au lieu de l'écran, puis quitte
+    #[arg(long, value_name = "FICHIER")]
+    image: Option<PathBuf>,
+
+    /// Index de l'écran à traduire
+    #[arg(short, long)]
+    monitor: Option<usize>,
+
+    /// Moteur de traduction
+    #[arg(short, long, value_enum)]
+    engine: Option<Engine>,
+
+    /// Langue source (ISO 639-1 ou "auto")
+    #[arg(short, long)]
+    source: Option<String>,
+
+    /// Langue cible (ISO 639-1)
+    #[arg(short, long)]
+    target: Option<String>,
+}
+
+fn main() -> ExitCode {
+    platform::init_process();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("ostranslator=info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("erreur : {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if cli.init_config {
+        let path = cli
+            .config
+            .clone()
+            .or_else(config::default_path)
+            .context("dossier de configuration introuvable, utilise --config")?;
+        config::write_example(&path)?;
+        println!("Configuration écrite : {}", path.display());
+        return Ok(());
+    }
+
+    if cli.list_monitors {
+        for m in capture::list_monitors()? {
+            println!(
+                "{}{} : {} — {}x{} à ({}, {}), échelle {}",
+                m.index,
+                if m.primary { "*" } else { "" },
+                m.name,
+                m.width,
+                m.height,
+                m.x,
+                m.y,
+                m.scale_factor
+            );
+        }
+        return Ok(());
+    }
+
+    let mut cfg = config::load(cli.config.as_deref())?;
+    apply_overrides(&mut cfg, &cli);
+
+    // Fournisseur TLS pour les appels HTTPS. ring plutôt qu'aws-lc-rs : aucune dépendance
+    // CMake/NASM à installer pour compiler sous Windows. Dépréciation liée au post-quantique
+    // seulement, sans impact ici.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let mut processor = build_processor(&cfg)?;
+
+    if let Some(path) = &cli.image {
+        let img = image::open(path)
+            .with_context(|| format!("lecture de {}", path.display()))?
+            .to_rgba8();
+        print_blocks(&processor.process(&img)?);
+        return Ok(());
+    }
+
+    let (monitor, info) = capture::select_monitor(cfg.capture.monitor)?;
+
+    if cli.once {
+        let img = monitor.capture_image().context("capture de l'écran")?;
+        print_blocks(&processor.process(&img)?);
+        return Ok(());
+    }
+
+    overlay::run(cfg, info, processor)
+}
+
+fn apply_overrides(cfg: &mut Config, cli: &Cli) {
+    if let Some(e) = cli.engine {
+        cfg.translate.engine = e;
+    }
+    if let Some(s) = &cli.source {
+        cfg.translate.source_lang = s.clone();
+    }
+    if let Some(t) = &cli.target {
+        cfg.translate.target_lang = t.clone();
+    }
+    if cli.monitor.is_some() {
+        cfg.capture.monitor = cli.monitor;
+    }
+}
+
+fn build_processor(cfg: &Config) -> Result<Processor> {
+    let languages = cfg
+        .ocr
+        .languages
+        .clone()
+        .unwrap_or_else(|| translate::tesseract_lang(&cfg.translate.source_lang).to_string());
+    let ocr = ocr::Tesseract::new(&cfg.ocr, languages);
+    ocr.check()?;
+    let engine = translate::build(&cfg.translate)?;
+    Ok(Processor {
+        ocr,
+        translator: translate::CachedTranslator::new(engine, 5000),
+    })
+}
+
+fn print_blocks(blocks: &[RenderBlock]) {
+    if blocks.is_empty() {
+        println!("(aucun texte détecté)");
+    }
+    for b in blocks {
+        println!(
+            "[{:.0},{:.0} {:.0}x{:.0}] {}\n    → {}",
+            b.x, b.y, b.w, b.h, b.source, b.text
+        );
+    }
+}

@@ -216,17 +216,33 @@ impl Tracked {
     }
 }
 
+/// Une zone modifiée touche le pourtour du bloc et est au moins aussi grande que la
+/// moitié du bloc (une petite animation voisine, un curseur clignotant, ne compte pas).
+fn disturbed(block: &Rect, line_height: f32, regions: &[Rect]) -> bool {
+    let margin = (line_height as i32).max(12);
+    let ring = block.expand(margin, margin);
+    regions
+        .iter()
+        .any(|r| r.intersects(&ring) && r.area() * 2 >= block.area())
+}
+
 struct Job {
     frame: Arc<RgbaImage>,
     gray: Gray,
     crops: Vec<Rect>,
 }
 
+/// Résultat d'une relecture. Une relecture peut arriver en deux fois : d'abord les blocs
+/// dont la traduction était en cache (affichés sans attendre le réseau), puis les autres.
 struct Done {
-    gray: Gray,
+    gray: Arc<Gray>,
     crops: Vec<Rect>,
     result: Result<Vec<RenderBlock>>,
     elapsed: Duration,
+    /// Premier envoi de la relecture : remplace les blocs des zones relues.
+    replace: bool,
+    /// Dernier envoi : le thread OCR est libre.
+    last: bool,
 }
 
 fn spawn_ocr(
@@ -241,17 +257,46 @@ fn spawn_ocr(
         .spawn(move || {
             for job in job_rx {
                 let started = Instant::now();
-                let result = processor.process_regions(&job.frame, &job.crops, threads);
-                let done = Done {
-                    gray: job.gray,
-                    crops: job.crops,
-                    result,
-                    elapsed: started.elapsed(),
+                let gray = Arc::new(job.gray);
+                let send = |result, replace, last| {
+                    let ok = done_tx
+                        .send(Done {
+                            gray: gray.clone(),
+                            crops: job.crops.clone(),
+                            result,
+                            elapsed: started.elapsed(),
+                            replace,
+                            last,
+                        })
+                        .is_ok();
+                    wake();
+                    ok
                 };
-                if done_tx.send(done).is_err() {
+                let blocks = match processor.recognize_regions(&job.frame, &job.crops, threads) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if !send(Err(e), true, true) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let (ready, missing) = processor.split_cached(&job.frame, blocks);
+                if missing.is_empty() {
+                    if !send(Ok(ready), true, true) {
+                        break;
+                    }
+                    continue;
+                }
+                // Les textes déjà connus s'affichent avant l'appel réseau pour les nouveaux.
+                let replaced = !ready.is_empty();
+                if replaced && !send(Ok(ready), true, false) {
                     break;
                 }
-                wake();
+                let rest = processor.translate_blocks(&job.frame, missing);
+                if !send(rest, !replaced, true) {
+                    break;
+                }
             }
         })
         .expect("création du thread OCR");
@@ -330,7 +375,9 @@ impl LiveEngine {
             loop {
                 match done_rx.try_recv() {
                     Ok(done) => {
-                        e.busy = false;
+                        if done.last {
+                            e.busy = false;
+                        }
                         if e.shared.enabled.load(Ordering::Relaxed) {
                             e.apply(done);
                         }
@@ -472,6 +519,16 @@ impl Engine {
         if (moved || self.retrack) && !self.hide_mode && !self.tracked.is_empty() {
             self.track(&gray);
         }
+        if moved
+            && self.hide_mode
+            && !self.tracked.is_empty()
+            && let Some(p) = &self.prev
+        {
+            let regions = DiffGrid::compute(p, &gray, &mask)
+                .map(|d| d.regions())
+                .unwrap_or_default();
+            self.drop_disturbed(&regions);
+        }
         self.retrack = false;
 
         let differs = match &self.reference {
@@ -486,6 +543,18 @@ impl Engine {
 
         self.prev = Some(gray.clone());
         self.latest = Some((Arc::new(img), gray));
+    }
+
+    /// Mode hide : impossible de voir le texte sous une traduction, mais si tout ce qui
+    /// l'entoure bouge (défilement, fenêtre déplacée), elle n'est plus à sa place.
+    /// On la retire ; la relecture suivante la remettra au bon endroit.
+    fn drop_disturbed(&mut self, regions: &[Rect]) {
+        let before = self.tracked.len();
+        self.tracked
+            .retain(|t| !disturbed(&t.rect(), t.block.line_height, regions));
+        if self.tracked.len() != before {
+            self.publish_as("dérangés");
+        }
     }
 
     /// Recale chaque bloc sur sa nouvelle position ; retire ceux dont le texte a disparu.
@@ -627,6 +696,10 @@ impl Engine {
             Err(e) => {
                 tracing::warn!("{e:#}");
                 self.shared.set_status(format!("{e:#}"), true);
+                if self.replay {
+                    // Rejeu : pas de nouvel essai, l'erreur est rendue par `--replay`.
+                    self.shared.quit.store(true, Ordering::SeqCst);
+                }
                 // On relira ces zones plus tard.
                 self.reference = None;
                 self.retry_at = Some(Instant::now() + ERROR_BACKOFF);
@@ -641,7 +714,7 @@ impl Engine {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for t in self.tracked.drain(..) {
-            if done.crops.iter().any(|c| c.intersects(&t.rect())) {
+            if done.replace && done.crops.iter().any(|c| c.intersects(&t.rect())) {
                 removed.push(t);
             } else {
                 kept.push(t);
@@ -678,10 +751,31 @@ impl Engine {
             .iter()
             .map(|c| format!("{},{} {}x{}", c.x, c.y, c.w, c.h))
             .collect();
+        let kind = match (done.replace, done.last) {
+            (true, true) => "ocr",
+            (true, false) => "ocr, en cache",
+            (false, _) => "ocr, traduits",
+        };
         self.publish_as(&format!(
-            "ocr [{}] en {:?}",
+            "{kind} [{}] en {:?}",
             zones.join(" | "),
             done.elapsed
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_nearby_change_does_not_disturb_a_block() {
+        let block = Rect::new(100, 100, 400, 30);
+        // Curseur clignotant juste à côté.
+        assert!(!disturbed(&block, 30.0, &[Rect::new(510, 105, 24, 24)]));
+        // Contenu loin du bloc.
+        assert!(!disturbed(&block, 30.0, &[Rect::new(900, 600, 500, 200)]));
+        // Défilement : tout le pourtour change.
+        assert!(disturbed(&block, 30.0, &[Rect::new(80, 40, 600, 300)]));
     }
 }

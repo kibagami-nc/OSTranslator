@@ -111,7 +111,8 @@ impl eframe::App for OverlayApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.shared.hidden_for_capture.load(Ordering::Acquire) {
-            self.shared.drawn.lock().unwrap().clear();
+            // `drawn` garde les zones d'avant : la prochaine image peut encore contenir
+            // l'overlay, ou pas encore, et elles doivent rester ignorées dans les deux cas.
             return;
         }
         let ctx = ui.ctx().clone();

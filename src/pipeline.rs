@@ -96,17 +96,17 @@ impl Processor {
     }
 
     /// OCR des seules zones `crops` (pixels de `img`), lancé en parallèle sur `threads`
-    /// processus Tesseract, puis traduction en un seul lot. Coordonnées relatives à `img`.
-    pub fn process_regions(
-        &mut self,
+    /// processus Tesseract. Coordonnées relatives à `img`.
+    pub fn recognize_regions(
+        &self,
         img: &RgbaImage,
         crops: &[Rect],
         threads: usize,
-    ) -> Result<Vec<RenderBlock>> {
+    ) -> Result<Vec<TextBlock>> {
         let (w, h) = img.dimensions();
         let full = crops.len() == 1 && crops[0] == Rect::new(0, 0, w as i32, h as i32);
         if full {
-            return self.process(img);
+            return self.ocr.recognize(img);
         }
         let ocr = &self.ocr;
         let threads = threads.max(1);
@@ -146,10 +146,28 @@ impl Processor {
         for r in results {
             blocks.extend(r?);
         }
-        self.translate_blocks(img, blocks)
+        Ok(blocks)
     }
 
-    fn translate_blocks(
+    /// Sépare les blocs dont la traduction est déjà en cache (prêts à afficher, sans réseau)
+    /// de ceux qu'il faut encore traduire.
+    pub fn split_cached(
+        &self,
+        img: &RgbaImage,
+        blocks: Vec<TextBlock>,
+    ) -> (Vec<RenderBlock>, Vec<TextBlock>) {
+        let mut ready = Vec::new();
+        let mut missing = Vec::new();
+        for b in blocks {
+            match self.translator.cached(&b.text) {
+                Some(t) => ready.push(render_block(img, &b, t.to_string(), ready.len() as u64)),
+                None => missing.push(b),
+            }
+        }
+        (ready, missing)
+    }
+
+    pub fn translate_blocks(
         &mut self,
         img: &RgbaImage,
         blocks: Vec<TextBlock>,
@@ -163,22 +181,24 @@ impl Processor {
             .iter()
             .zip(translated)
             .enumerate()
-            .map(|(i, (b, text))| {
-                let bg = border_color(img, b);
-                RenderBlock {
-                    id: i as u64,
-                    x: b.x,
-                    y: b.y,
-                    w: b.w,
-                    h: b.h,
-                    line_height: b.line_height,
-                    source: b.text.clone(),
-                    text,
-                    bg,
-                    fg: contrast(bg),
-                }
-            })
+            .map(|(i, (b, text))| render_block(img, b, text, i as u64))
             .collect())
+    }
+}
+
+fn render_block(img: &RgbaImage, b: &TextBlock, text: String, id: u64) -> RenderBlock {
+    let bg = border_color(img, b);
+    RenderBlock {
+        id,
+        x: b.x,
+        y: b.y,
+        w: b.w,
+        h: b.h,
+        line_height: b.line_height,
+        source: b.text.clone(),
+        text,
+        bg,
+        fg: contrast(bg),
     }
 }
 

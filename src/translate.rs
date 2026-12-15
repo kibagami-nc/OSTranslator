@@ -254,6 +254,11 @@ impl CachedTranslator {
         }
     }
 
+    /// Traduction déjà connue, sans appel réseau.
+    pub fn cached(&self, text: &str) -> Option<&str> {
+        self.cache.get(text).map(String::as_str)
+    }
+
     pub fn translate(&mut self, texts: &[String]) -> Result<Vec<String>> {
         let mut missing: Vec<String> = Vec::new();
         for t in texts {

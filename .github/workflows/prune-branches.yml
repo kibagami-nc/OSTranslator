@@ -1,0 +1,31 @@
+name: Nettoyage des branches
+
+# Supprime toute branche dont le dernier commit est déjà dans main
+# (fusion en avance rapide ou merge commit). Lancé à chaque push sur main.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Supprimer les branches fusionnées dans main
+        run: |
+          git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin |
+          while read -r branch; do
+            case "$branch" in main|HEAD) continue ;; esac
+            if git merge-base --is-ancestor "origin/$branch" origin/main; then
+              echo "Suppression de $branch (fusionnée dans main)"
+              git push origin --delete "$branch"
+            fi
+          done

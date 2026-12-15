@@ -63,7 +63,6 @@ impl Rect {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
-    #[cfg(test)]
     pub fn translate(&self, dx: i32, dy: i32) -> Rect {
         Rect::new(self.x + dx, self.y + dy, self.w, self.h)
     }

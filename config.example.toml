@@ -29,6 +29,9 @@ threads = 0
 [capture]
 # Index de l'écran (ostranslator --list-monitors). Par défaut : écran principal.
 # monitor = 0
+# Ne traduire qu'une partie de l'écran (pixels, relatifs à l'écran), par exemple
+# la bande des sous-titres d'un jeu. Moins de CPU, relectures plus rapides.
+# region = { x = 0, y = 800, w = 1920, h = 280 }
 # Mode direct : capture continue, les traductions suivent le défilement et seules
 # les zones modifiées sont relues. false = une passe complète toutes les interval_ms.
 live = true

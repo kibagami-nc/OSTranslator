@@ -106,11 +106,46 @@ pub enum CaptureMode {
     Hide,
 }
 
+/// Rectangle de l'écran, en pixels physiques.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl std::str::FromStr for Region {
+    type Err = String;
+
+    /// Format `X,Y,LARGEUR,HAUTEUR`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        let err = || format!("zone invalide « {s} », format attendu X,Y,LARGEUR,HAUTEUR");
+        if parts.len() != 4 {
+            return Err(err());
+        }
+        let r = Region {
+            x: parts[0].parse().map_err(|_| err())?,
+            y: parts[1].parse().map_err(|_| err())?,
+            w: parts[2].parse().map_err(|_| err())?,
+            h: parts[3].parse().map_err(|_| err())?,
+        };
+        if r.w == 0 || r.h == 0 {
+            return Err(err());
+        }
+        Ok(r)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureConfig {
     /// Index de l'écran (voir `--list-monitors`). Par défaut : écran principal.
     pub monitor: Option<usize>,
+    /// Ne traduire qu'une partie de l'écran (pixels physiques, relatifs à l'écran).
+    /// Mode direct uniquement.
+    pub region: Option<Region>,
     /// Mode direct : capture continue, suivi des blocs et OCR des seules zones modifiées.
     /// `false` : ancien mode, une passe complète toutes les `interval_ms`.
     pub live: bool,
@@ -137,6 +172,7 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             monitor: None,
+            region: None,
             live: true,
             fps: 15,
             settle_ms: 150,
@@ -246,6 +282,22 @@ mod tests {
         let cfg: Config = toml::from_str("[translate]\ntarget_lang = \"en\"\n").unwrap();
         assert_eq!(cfg.translate.target_lang, "en");
         assert_eq!(cfg.capture.interval_ms, 1000);
+    }
+
+    #[test]
+    fn region_parses_from_toml_and_cli() {
+        let cfg: Config =
+            toml::from_str("[capture]\nregion = { x = 0, y = 800, w = 1920, h = 280 }\n").unwrap();
+        let expected = Region {
+            x: 0,
+            y: 800,
+            w: 1920,
+            h: 280,
+        };
+        assert_eq!(cfg.capture.region, Some(expected));
+        assert_eq!("0, 800,1920,280".parse::<Region>(), Ok(expected));
+        assert!("1,2,3".parse::<Region>().is_err());
+        assert!("1,2,0,4".parse::<Region>().is_err());
     }
 
     #[test]

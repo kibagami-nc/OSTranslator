@@ -57,6 +57,10 @@ struct Cli {
     #[arg(short, long)]
     monitor: Option<usize>,
 
+    /// Ne traduire qu'une zone de l'écran : X,Y,LARGEUR,HAUTEUR (pixels)
+    #[arg(short, long, value_name = "X,Y,L,H")]
+    region: Option<config::Region>,
+
     /// Moteur de traduction
     #[arg(short, long, value_enum)]
     engine: Option<Engine>,
@@ -208,6 +212,9 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) {
     }
     if let Some(t) = &cli.target {
         cfg.translate.target_lang = t.clone();
+    }
+    if cli.region.is_some() {
+        cfg.capture.region = cli.region;
     }
     if cli.monitor.is_some() {
         cfg.capture.monitor = cli.monitor;

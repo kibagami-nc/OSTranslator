@@ -208,10 +208,11 @@ impl Tracked {
         )
     }
 
-    fn render(&self) -> RenderBlock {
+    /// Bloc à afficher, en coordonnées de l'écran (`origin` : coin de la zone capturée).
+    fn render(&self, origin: (i32, i32)) -> RenderBlock {
         let mut b = self.block.clone();
-        b.x += self.offset.0 as f32;
-        b.y += self.offset.1 as f32;
+        b.x += (self.offset.0 + origin.0) as f32;
+        b.y += (self.offset.1 + origin.1) as f32;
         b
     }
 }
@@ -324,6 +325,9 @@ struct Engine {
     /// Des blocs viennent d'arriver de l'OCR : les recaler sur l'image courante.
     retrack: bool,
     replay: bool,
+    /// Coin de la zone capturée (`capture.region`) sur l'écran.
+    origin: (i32, i32),
+    region_warned: bool,
     /// Rejeu : fichier en cours, pour l'affichage.
     label: Option<String>,
 }
@@ -363,6 +367,8 @@ impl LiveEngine {
             retry_at: None,
             retrack: false,
             replay: self.replay.is_some(),
+            origin: (0, 0),
+            region_warned: false,
             label: None,
         };
         let mut source: Option<Source> = self
@@ -463,7 +469,7 @@ impl Engine {
     }
 
     fn publish_as(&self, event: &str) {
-        let blocks: Vec<RenderBlock> = self.tracked.iter().map(Tracked::render).collect();
+        let blocks: Vec<RenderBlock> = self.tracked.iter().map(|t| t.render(self.origin)).collect();
         self.shared.state.lock().unwrap().blocks = blocks;
         (self.wake)();
         self.print_replay(event);
@@ -480,7 +486,7 @@ impl Engine {
             return;
         }
         for t in &self.tracked {
-            let b = t.render();
+            let b = t.render(self.origin);
             println!(
                 "  #{} [{:.0},{:.0} {:.0}x{:.0}] {} → {}",
                 b.id, b.x, b.y, b.w, b.h, b.source, b.text
@@ -496,15 +502,43 @@ impl Engine {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|r| r.expand(6, 6))
+                .map(|r| r.expand(6, 6).translate(-self.origin.0, -self.origin.1))
                 .collect()
         } else {
             Vec::new()
         }
     }
 
+    /// Garde la zone `capture.region` de l'image, s'il y en a une. Tout le moteur travaille
+    /// ensuite dans les coordonnées de cette zone ; `origin` les ramène à l'écran.
+    fn crop(&mut self, img: RgbaImage) -> RgbaImage {
+        let Some(r) = self.cfg.capture.region else {
+            self.origin = (0, 0);
+            return img;
+        };
+        let (w, h) = img.dimensions();
+        let c = Rect::new(r.x, r.y, r.w as i32, r.h as i32).clamp_to(w, h);
+        if c.w < 8 || c.h < 8 {
+            if !self.region_warned {
+                tracing::warn!("capture.region en dehors de l'écran ({w}x{h}), ignorée");
+                self.region_warned = true;
+            }
+            self.origin = (0, 0);
+            return img;
+        }
+        if self.origin != (c.x, c.y) {
+            // La zone a bougé (changement de résolution) : on repart de zéro.
+            self.tracked.clear();
+            self.reference = None;
+            self.prev = None;
+            self.origin = (c.x, c.y);
+        }
+        image::imageops::crop_imm(&img, c.x as u32, c.y as u32, c.w as u32, c.h as u32).to_image()
+    }
+
     fn on_frame(&mut self, img: RgbaImage) {
         let now = Instant::now();
+        let img = self.crop(img);
         let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
         let mask = self.mask();
 
@@ -647,6 +681,7 @@ impl Engine {
         self.last_clean = Instant::now();
         match captured {
             Ok(img) => {
+                let img = self.crop(img);
                 let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
                 Some((Arc::new(img), gray))
             }

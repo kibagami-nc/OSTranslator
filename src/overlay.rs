@@ -41,6 +41,8 @@ pub struct OverlayApp {
     font_scale: f32,
     animate: bool,
     shown: HashMap<u64, Shown>,
+    /// Zone traduite (`capture.region`), encadrée tant que le message de statut est affiché.
+    region: Option<crate::config::Region>,
     _hotkeys: Option<GlobalHotKeyManager>,
 }
 
@@ -144,6 +146,20 @@ impl eframe::App for OverlayApp {
 
         if let Some(s) = &st.status {
             let age = s.at.elapsed().as_secs_f32();
+            if let Some(r) = self.region.filter(|_| age < STATUS_SECS) {
+                // Juste à l'extérieur de la zone : jamais dans les captures.
+                let rect = Rect::from_min_size(
+                    Pos2::new(r.x as f32 / ppp, r.y as f32 / ppp),
+                    Vec2::new(r.w as f32 / ppp, r.h as f32 / ppp),
+                )
+                .expand(3.0);
+                painter.rect_stroke(
+                    rect,
+                    4.0,
+                    egui::Stroke::new(2.0, Color32::from_rgba_unmultiplied(80, 170, 255, 200)),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if s.error || age < STATUS_SECS {
                 let color = if s.error {
                     Color32::from_rgb(255, 140, 130)
@@ -383,6 +399,7 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 font_scale: cfg.overlay.font_scale.clamp(0.3, 4.0),
                 animate: cfg.overlay.animate,
                 shown: HashMap::new(),
+                region: cfg.capture.region.filter(|_| cfg.capture.live),
                 _hotkeys: hotkeys,
             }))
         }),

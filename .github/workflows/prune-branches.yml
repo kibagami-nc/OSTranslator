@@ -1,7 +1,8 @@
 name: Nettoyage des branches
 
-# Supprime toute branche dont le dernier commit est déjà dans main
-# (fusion en avance rapide ou merge commit). Lancé à chaque push sur main.
+# Supprime toute branche dont le contenu est déjà dans main : fusion en avance
+# rapide, merge commit, ou commits repris un par un (cherry-pick, rebase).
+# Lancé à chaque push sur main.
 
 on:
   push:
@@ -26,6 +27,9 @@ jobs:
             case "$branch" in main|HEAD) continue ;; esac
             if git merge-base --is-ancestor "origin/$branch" origin/main; then
               echo "Suppression de $branch (fusionnée dans main)"
+              git push origin --delete "$branch"
+            elif ! git cherry origin/main "origin/$branch" | grep -q '^+'; then
+              echo "Suppression de $branch (commits déjà repris dans main)"
               git push origin --delete "$branch"
             fi
           done

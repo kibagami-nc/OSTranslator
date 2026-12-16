@@ -20,6 +20,8 @@ pub struct Config {
 pub enum Engine {
     Deepl,
     Libretranslate,
+    /// Google Traduction, point d'accès public gratuit (sans clé).
+    Google,
     /// Ne traduit pas : préfixe le texte avec la langue cible. Utile pour tester sans clé API.
     Debug,
 }
@@ -75,7 +77,7 @@ impl TranslateConfig {
             .or_else(|| match self.engine {
                 Engine::Deepl => env_nonempty("DEEPL_API_KEY"),
                 Engine::Libretranslate => env_nonempty("LIBRETRANSLATE_API_KEY"),
-                Engine::Debug => None,
+                Engine::Debug | Engine::Google => None,
             })
     }
 }
@@ -570,7 +572,7 @@ mod tests {
         let mut cfg = Config::default();
         save(&path, &cfg).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# libretranslate | deepl | debug"));
+        assert!(text.contains("# libretranslate | google | deepl | debug"));
         assert!(text.contains("# auto | exclude | hide"));
 
         std::fs::write(

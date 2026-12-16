@@ -12,7 +12,7 @@ Mode direct (par défaut, `capture.live = true`) :
 2. **Suivi** : chaque image est réduite en niveaux de gris (≈ 3 ms en 1080p). Les traductions affichées sont recalées sur leur texte d'origine à chaque image, ce qui leur permet de suivre un défilement ou une fenêtre déplacée sans attendre l'OCR. Une traduction dont le texte a changé ou disparu est retirée tout de suite.
 3. **Zones modifiées** : l'image est comparée à la dernière image lue. Seules les zones qui ont changé sont relues, élargies aux paragraphes qu'elles touchent.
 4. **OCR** avec Tesseract, lancé dès que l'écran est immobile depuis `settle_ms` (150 ms), ou au plus tard après `max_wait_ms` s'il bouge sans arrêt. Les zones sont lues en parallèle par plusieurs processus Tesseract (`ocr.threads`) ; une grande zone (l'écran entier à la première passe) est découpée en bandes horizontales entre les lignes de texte, lues elles aussi en parallèle.
-5. **Traduction** (DeepL ou LibreTranslate) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau, même lors d'une session précédente (cache sur disque, `translate.persistent_cache`).
+5. **Traduction** (LibreTranslate, Google Traduction ou DeepL) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau, même lors d'une session précédente (cache sur disque, `translate.persistent_cache`).
 6. **Overlay** (`egui`) : chaque traduction est dessinée à l'emplacement du texte d'origine, avec un léger glissement quand elle bouge et un fondu quand elle apparaît ou disparaît (`overlay.animate`).
 
 `capture.live = false` revient à l'ancien fonctionnement : une passe complète toutes les `interval_ms`.
@@ -43,6 +43,7 @@ Vérifier avec `tesseract --list-langs`.
   ```
 
   Il s'installe dans un environnement Python dédié (`~/.local/share/ostranslator/libretranslate` sous Linux, `%LOCALAPPDATA%\ostranslator\libretranslate` sous Windows). Au premier lancement, il télécharge les modèles des langues source et cible (connexion internet nécessaire, une à quelques minutes) ; ensuite tout fonctionne hors ligne. Avec `source_lang = "auto"`, seul l'anglais est chargé comme source : régler `translate.server_languages` (ex. `"en,ja,fr"`) pour en ajouter. Journal du serveur : `libretranslate.log` dans le même dossier de données. Un serveur LibreTranslate déjà lancé sur le port 5000 est réutilisé tel quel. `translate.url` vers un serveur distant désactive le serveur local.
+- **Google Traduction** (`engine = "google"`) : gratuit, sans compte ni installation, bien meilleur que LibreTranslate, mais en ligne. Passe par le point d'accès public de Google (celui des extensions de navigateur), non officiel : il peut être limité en cas d'usage très intensif.
 - **DeepL** : meilleure qualité, clé API gratuite sur deepl.com (500 000 caractères/mois). Les clés gratuites finissent par `:fx`.
 - **debug** : ne traduit pas, préfixe le texte avec `[fr]`. Pour tester sans clé.
 
@@ -102,7 +103,7 @@ Pendant la traduction, une icône dans la barre système donne accès à : « Tr
 
 Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 
-- `ocr.languages` : langues Tesseract du texte source (`eng`, `jpn`, `chi_sim`, `eng+fra`...). Par défaut, déduit de `translate.source_lang`.
+- `ocr.languages` : langues Tesseract du texte source (`eng`, `jpn`, `chi_sim`, `eng+fra`...). Par défaut, déduit de `translate.source_lang` ; avec `source_lang = "auto"`, la langue est détectée d'après le texte lu et l'OCR passe au modèle correspondant s'il est installé (ex. `tesseract-ocr-fra` pour le français : accents corrects).
 - `ocr.psm = 11` : meilleur pour les interfaces et les jeux (texte épars).
 - `ocr.upscale` : `0` (par défaut) choisit l'agrandissement d'après la taille du texte déjà lu ; `2.0` force un agrandissement fixe.
 - `capture.region` (ou `--region X,Y,L,H`) : ne traduit qu'une partie de l'écran, en pixels relatifs à l'écran. Moins de CPU et des relectures plus rapides, idéal pour les sous-titres d'un jeu ou d'une vidéo. La zone est encadrée quelques secondes au démarrage. Mode direct uniquement.

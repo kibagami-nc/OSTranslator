@@ -136,7 +136,12 @@ impl SettingsApp {
             egui::ComboBox::from_id_salt("moteur")
                 .selected_text(engine_label(t.engine))
                 .show_ui(ui, |ui| {
-                    for e in [Engine::Libretranslate, Engine::Deepl, Engine::Debug] {
+                    for e in [
+                        Engine::Libretranslate,
+                        Engine::Google,
+                        Engine::Deepl,
+                        Engine::Debug,
+                    ] {
                         ui.selectable_value(&mut t.engine, e, engine_label(e));
                     }
                 });
@@ -554,6 +559,7 @@ fn engine_label(e: Engine) -> &'static str {
     match e {
         Engine::Libretranslate => "LibreTranslate (hors ligne)",
         Engine::Deepl => "DeepL (clé API)",
+        Engine::Google => "Google Traduction (gratuit, en ligne)",
         Engine::Debug => "Debug (sans traduction)",
     }
 }

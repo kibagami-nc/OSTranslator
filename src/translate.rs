@@ -26,6 +26,7 @@ pub fn build(
         }),
         Engine::Deepl => Box::new(DeepL::new(cfg)?),
         Engine::Libretranslate => Box::new(LibreTranslate::new(cfg, server)?),
+        Engine::Google => Box::new(Google::new(cfg)?),
     })
 }
 
@@ -267,6 +268,118 @@ impl Translator for LibreTranslate {
 
 // ---------------------------------------------------------------------------
 
+/// Google Traduction par son point d'accès public (celui des extensions de navigateur) :
+/// gratuit, sans clé, bonne qualité. Non officiel : peut limiter un usage intensif.
+pub struct Google {
+    client: reqwest::blocking::Client,
+    url: String,
+}
+
+const GOOGLE_URL: &str = "https://translate.googleapis.com/translate_a/t";
+/// Caractères par requête (la requête part en POST, mais Google refuse les très gros lots).
+const GOOGLE_MAX_CHARS: usize = 4000;
+
+fn google_lang(lang: &str) -> String {
+    let l = lang.trim().to_ascii_lowercase();
+    match l.as_str() {
+        "" | "auto" => "auto".into(),
+        "zh" | "zh-cn" | "zh-hans" | "zh_cn" => "zh-CN".into(),
+        "zh-tw" | "zh-hant" | "zh_tw" => "zh-TW".into(),
+        "he" => "iw".into(),
+        other => other.split(['-', '_']).next().unwrap_or(other).to_string(),
+    }
+}
+
+/// Encodage `application/x-www-form-urlencoded`.
+fn form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Réponse : une traduction par texte, chaîne seule ou `[traduction, langue détectée]`.
+fn parse_google(body: &str, expected: usize) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        anyhow!("réponse Google invalide (limite de requêtes atteinte ? réessaie plus tard)")
+    })?;
+    let items = v
+        .as_array()
+        .ok_or_else(|| anyhow!("réponse Google inattendue"))?;
+    let out: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(a) => a.first().and_then(|s| s.as_str()).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    if out.len() != expected {
+        bail!(
+            "Google : {} traductions reçues pour {expected} textes",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+impl Google {
+    fn new(cfg: &TranslateConfig) -> Result<Self> {
+        Ok(Self {
+            client: http_client()?,
+            url: format!(
+                "{GOOGLE_URL}?client=gtx&sl={}&tl={}",
+                google_lang(&cfg.source_lang),
+                google_lang(&cfg.target_lang)
+            ),
+        })
+    }
+}
+
+impl Translator for Google {
+    fn translate(&self, texts: &[String]) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(texts.len());
+        let mut start = 0;
+        while start < texts.len() {
+            // Lot borné en caractères (au moins un texte).
+            let mut end = start + 1;
+            let mut chars = texts[start].len();
+            while end < texts.len() && chars + texts[end].len() <= GOOGLE_MAX_CHARS {
+                chars += texts[end].len();
+                end += 1;
+            }
+            let chunk = &texts[start..end];
+            let body = chunk
+                .iter()
+                .map(|t| format!("q={}", form_encode(t)))
+                .collect::<Vec<_>>()
+                .join("&");
+            let resp = self
+                .client
+                .post(&self.url)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(body)
+                .send()
+                .context("Google Traduction injoignable")?;
+            let text = check_status(resp, "Google")?
+                .text()
+                .context("réponse Google illisible")?;
+            out.extend(parse_google(&text, chunk.len())?);
+            start = end;
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+
 /// Cache devant un moteur : un texte déjà vu n'est jamais retraduit. Quand il est
 /// plein, les entrées les plus anciennes sont oubliées. Avec un [`DiskCache`], les
 /// traductions survivent d'une session à l'autre.
@@ -468,6 +581,26 @@ mod tests {
         assert!(matches!(many.translated, LibreText::Many(v) if v.len() == 2));
         let one: LibreResponse = serde_json::from_str(r#"{"translatedText":"a"}"#).unwrap();
         assert!(matches!(one.translated, LibreText::One(_)));
+    }
+
+    #[test]
+    fn google_request_and_responses() {
+        assert_eq!(google_lang("auto"), "auto");
+        assert_eq!(google_lang("zh"), "zh-CN");
+        assert_eq!(google_lang("en-GB"), "en");
+        assert_eq!(form_encode("Prêt ? a&b=c"), "Pr%C3%AAt+%3F+a%26b%3Dc");
+        // Langue source fixée : chaînes seules.
+        assert_eq!(
+            parse_google(r#"["Bonjour le monde","Paramètres"]"#, 2).unwrap(),
+            ["Bonjour le monde", "Paramètres"]
+        );
+        // Langue source « auto » : [traduction, langue détectée].
+        assert_eq!(
+            parse_google(r#"[["Bonjour","en"],["Salut","en"]]"#, 2).unwrap(),
+            ["Bonjour", "Salut"]
+        );
+        assert!(parse_google(r#"["a"]"#, 2).is_err());
+        assert!(parse_google("<html>sorry</html>", 1).is_err());
     }
 
     #[test]

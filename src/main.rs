@@ -11,6 +11,8 @@ mod pipeline;
 mod platform;
 mod translate;
 mod vision;
+#[cfg(target_os = "linux")]
+mod wayland_stream;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

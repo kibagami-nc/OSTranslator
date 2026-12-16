@@ -107,7 +107,7 @@ Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 
 ## Limitations connues
 
-- **Wayland** : l'overlay passe par XWayland (`overlay.force_x11 = true`), car Wayland natif ne permet ni de positionner une fenêtre ni de la garder au premier plan. Sous GNOME, la capture directe est refusée : OSTranslator passe alors par le portail de partage d'écran (PipeWire). Le système demande à chaque lancement quel écran partager : choisir l'écran entier, celui où s'affiche l'overlay. Une session X11 évite cette demande.
+- **Wayland** : l'overlay passe par XWayland (`overlay.force_x11 = true`), car Wayland natif ne permet ni de positionner une fenêtre ni de la garder au premier plan. Sous GNOME, la capture directe est refusée : OSTranslator passe alors par le portail de partage d'écran (PipeWire). Au premier lancement, le système demande quel écran partager : choisir l'écran entier, celui où s'affiche l'overlay. L'autorisation est mémorisée (jeton dans `~/.local/share/ostranslator/screencast_token`) et la question ne revient plus ; supprimer ce fichier pour choisir un autre écran. Si le portail refuse le jeton, la question est reposée. Une session X11 évite cette demande.
 - **Linux X11** : la transparence demande un compositeur (actif par défaut sur GNOME, KDE, XFCE avec compositing activé, ou picom).
 - **Raccourcis globaux sous Wayland** : ils ne fonctionnent que si une fenêtre XWayland a le focus. Sinon, quitter avec `Ctrl+C` dans le terminal.
 - **Jeux** : les jeux en plein écran exclusif passent au-dessus de l'overlay. Utiliser le mode fenêtré sans bordure. Certains anti-cheats bloquent la capture.

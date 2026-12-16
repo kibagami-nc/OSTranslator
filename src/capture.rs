@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,7 +81,7 @@ pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
         let opts = xcap::VideoRecorderOptions::default().fps(fps.clamp(1, 60));
         match monitor
             .video_recorder_with_options(opts)
-            .and_then(|(rec, rx)| rec.start().map(|()| FrameStream::new(rec, rx)))
+            .and_then(|(rec, rx)| rec.start().map(|()| FrameStream::from_recorder(rec, rx)))
         {
             Ok(r) => Ok(Some(r)),
             Err(e) => {
@@ -91,6 +92,7 @@ pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(not(target_os = "linux"))]
         let _ = fps;
         if !is_wayland() {
             return Ok(None);
@@ -103,6 +105,15 @@ pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
             "capture directe refusée par Wayland ({}), passage par le portail de partage d'écran",
             direct.err().map(|e| e.to_string()).unwrap_or_default()
         );
+        // Notre session mémorise l'autorisation (plus de question à chaque lancement) ;
+        // l'enregistreur de xcap reste le repli.
+        #[cfg(target_os = "linux")]
+        match crate::wayland_stream::open(fps) {
+            Ok(s) => return Ok(Some(FrameStream::new(s.frames, s.stop))),
+            Err(e) => {
+                tracing::warn!("partage d'écran mémorisé indisponible ({e:#}), repli sur xcap")
+            }
+        }
         let (rec, rx) = monitor.video_recorder().map_err(|e| {
             anyhow!(
                 "partage d'écran refusé ou indisponible ({e}). Sous Wayland, accepte la \
@@ -110,7 +121,7 @@ pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
             )
         })?;
         rec.start().context("démarrage du flux de capture")?;
-        Ok(Some(FrameStream::new(rec, rx)))
+        Ok(Some(FrameStream::from_recorder(rec, rx)))
     }
 }
 
@@ -118,7 +129,7 @@ pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
 /// arrivée, ce qui permet d'attendre une image postérieure à un instant donné (mode hide :
 /// une image prise après l'effacement de l'overlay, pas une image encore en file).
 pub struct FrameStream {
-    recorder: xcap::VideoRecorder,
+    stop: Option<Box<dyn FnOnce() + Send>>,
     slot: Arc<(Mutex<Slot>, Condvar)>,
     alive: Arc<AtomicBool>,
 }
@@ -130,16 +141,39 @@ struct Slot {
 }
 
 impl FrameStream {
-    pub fn new(recorder: xcap::VideoRecorder, rx: xcap::FrameReceiver) -> FrameStream {
+    /// Flux de l'enregistreur vidéo de xcap.
+    pub fn from_recorder(recorder: xcap::VideoRecorder, rx: xcap::FrameReceiver) -> FrameStream {
+        FrameStream::with_source(
+            move |wait| rx.recv_timeout(wait),
+            move || {
+                let _ = recorder.stop();
+            },
+        )
+    }
+
+    /// Flux générique : images reçues sur `rx`, `stop` appelé à la fermeture.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn new(
+        rx: std::sync::mpsc::Receiver<xcap::Frame>,
+        stop: impl FnOnce() + Send + 'static,
+    ) -> FrameStream {
+        FrameStream::with_source(move |wait| rx.recv_timeout(wait), stop)
+    }
+
+    fn with_source(
+        mut recv: impl FnMut(Duration) -> std::result::Result<xcap::Frame, RecvTimeoutError>
+        + Send
+        + 'static,
+        stop: impl FnOnce() + Send + 'static,
+    ) -> FrameStream {
         let slot: Arc<(Mutex<Slot>, Condvar)> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (slot2, alive2) = (slot.clone(), alive.clone());
         std::thread::Builder::new()
             .name("ostranslator-stream".into())
             .spawn(move || {
-                use std::sync::mpsc::RecvTimeoutError;
                 while alive2.load(Ordering::Relaxed) {
-                    match rx.recv_timeout(Duration::from_millis(200)) {
+                    match recv(Duration::from_millis(200)) {
                         Ok(frame) => {
                             let (lock, cv) = &*slot2;
                             lock.lock().unwrap().frame = Some((Instant::now(), frame));
@@ -155,7 +189,7 @@ impl FrameStream {
             })
             .expect("thread du flux de capture");
         FrameStream {
-            recorder,
+            stop: Some(Box::new(stop)),
             slot,
             alive,
         }
@@ -194,7 +228,9 @@ impl FrameStream {
 impl Drop for FrameStream {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
-        let _ = self.recorder.stop();
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
     }
 }
 

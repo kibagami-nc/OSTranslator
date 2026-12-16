@@ -2582,11 +2582,14 @@ name = "ostranslator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "clap",
  "dirs",
  "eframe",
  "global-hotkey",
  "image",
+ "pipewire",
+ "pollster",
  "raw-window-handle",
  "reqwest",
  "rustls",

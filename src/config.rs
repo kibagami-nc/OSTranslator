@@ -49,6 +49,8 @@ pub struct TranslateConfig {
     pub server_timeout_s: u64,
     /// Garde les traductions sur disque d'une session à l'autre (sauf moteur `debug`).
     pub persistent_cache: bool,
+    /// Menu de choix des langues source et cible au lancement de l'overlay.
+    pub ask_at_start: bool,
 }
 
 impl Default for TranslateConfig {
@@ -65,6 +67,7 @@ impl Default for TranslateConfig {
             server_languages: None,
             server_timeout_s: 900,
             persistent_cache: true,
+            ask_at_start: true,
         }
     }
 }
@@ -473,6 +476,7 @@ mod tests {
         assert_eq!(parsed.translate.engine, def.translate.engine);
         assert_eq!(parsed.translate.target_lang, def.translate.target_lang);
         assert_eq!(parsed.translate.local_server, def.translate.local_server);
+        assert_eq!(parsed.translate.ask_at_start, def.translate.ask_at_start);
         assert_eq!(parsed.translate.server_port, def.translate.server_port);
         assert_eq!(
             parsed.translate.server_timeout_s,

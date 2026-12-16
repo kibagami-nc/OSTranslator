@@ -5,6 +5,7 @@ mod capture;
 mod config;
 mod disk_cache;
 mod langdetect;
+mod launcher;
 mod live;
 mod local_server;
 mod loupe;
@@ -57,6 +58,10 @@ struct Cli {
     /// Ouvre la fenêtre de réglages
     #[arg(long)]
     settings: bool,
+
+    /// Menu de choix des langues (processus enfant lancé avant l'overlay)
+    #[arg(long, hide = true)]
+    launcher: bool,
 
     /// Capture l'écran une fois, affiche les traductions dans le terminal et quitte
     #[arg(long)]
@@ -149,6 +154,20 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if cli.launcher {
+        let path = cli
+            .config
+            .clone()
+            .or_else(config::default_path)
+            .context("dossier de configuration introuvable, utilise --config")?;
+        let cfg = if path.exists() {
+            config::load(Some(&path))?
+        } else {
+            Config::default()
+        };
+        return launcher::run(path, cfg);
+    }
+
     if cli.settings {
         let path = cli
             .config
@@ -167,6 +186,22 @@ fn run(cli: Cli) -> Result<()> {
     let mut cfg = config::load(cli.config.as_deref())?;
     apply_overrides(&mut cfg, &cli);
 
+    // Menu des langues avant l'overlay, sauf langues données en ligne de commande ou
+    // relance après les réglages (OSTRANSLATOR_NO_LAUNCHER).
+    let console = cli.image.is_some() || cli.once || !cli.replay.is_empty();
+    if !console
+        && cfg.translate.ask_at_start
+        && cli.source.is_none()
+        && cli.target.is_none()
+        && std::env::var_os("OSTRANSLATOR_NO_LAUNCHER").is_none()
+    {
+        if !launcher::ask(cli.config.as_deref())? {
+            return Ok(());
+        }
+        cfg = config::load(cli.config.as_deref())?;
+        apply_overrides(&mut cfg, &cli);
+    }
+
     // Fournisseur TLS pour les appels HTTPS. ring plutôt qu'aws-lc-rs : aucune dépendance
     // CMake/NASM à installer pour compiler sous Windows. Dépréciation liée au post-quantique
     // seulement, sans impact ici.
@@ -174,7 +209,6 @@ fn run(cli: Cli) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Mode console (--image, --once, --replay) : sans serveur, inutile d'aller plus loin.
-    let console = cli.image.is_some() || cli.once || !cli.replay.is_empty();
     // Serveur LibreTranslate local : vit jusqu'à la fin de `run`, arrêté à sa destruction.
     // Si le lancement échoue en mode overlay, l'appli démarre quand même et affiche
     // l'erreur à chaque tentative de traduction.

@@ -30,6 +30,9 @@ server_timeout_s = 900
 # Garde les traductions sur disque d'une session à l'autre : un texte déjà traduit
 # ne repasse jamais par le réseau (~/.cache/ostranslator, %LOCALAPPDATA%\ostranslator).
 persistent_cache = true
+# Au lancement, petit menu pour choisir la langue source et la langue cible
+# (le choix est enregistré ici). false = lancer directement.
+ask_at_start = true
 
 [ocr]
 # Langues Tesseract du texte à lire (ex: "eng", "eng+fra", "chi_sim", "jpn").

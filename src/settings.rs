@@ -155,6 +155,10 @@ impl SettingsApp {
             language_picker(ui, "langue_cible", &mut t.target_lang, false);
             ui.end_row();
 
+            ui.label("");
+            ui.checkbox(&mut t.ask_at_start, "Demander les langues au lancement");
+            ui.end_row();
+
             ui.label("Clé API");
             ui.horizontal(|ui| {
                 let mut key = t.api_key.clone().unwrap_or_default();
@@ -522,7 +526,7 @@ fn optional_text(
 }
 
 /// Liste des langues courantes plus saisie libre du code.
-fn language_picker(ui: &mut egui::Ui, id: &str, code: &mut String, allow_auto: bool) {
+pub(crate) fn language_picker(ui: &mut egui::Ui, id: &str, code: &mut String, allow_auto: bool) {
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt(id)
             .selected_text(language_label(code))

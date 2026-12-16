@@ -126,6 +126,10 @@ ostranslator --replay captures/ -e debug  # rejoue des images dans le moteur du 
 
 `--replay` fait passer une suite d'images (fichiers, ou dossier lu dans l'ordre alphabétique) dans le moteur du mode direct, sans écran ni overlay, et écrit chaque mise à jour : suivi (`suivi`) et relectures OCR (`ocr`, avec les zones relues). Utile pour comprendre un comportement ou le reproduire.
 
+### Menu de lancement
+
+Au lancement, une petite fenêtre demande la langue du texte (ou détection automatique) et la langue de traduction, puis « Lancer la traduction » (Entrée). Le choix est enregistré dans la configuration. Pour lancer directement : décoche « Afficher ce menu à chaque lancement » (ou `ask_at_start = false` dans `[translate]`), ou passe `--source` / `--target`.
+
 ### La loupe
 
 En mode direct, OSTranslator s'ouvre en **loupe** : un cadre transparent, toujours au premier plan, qui ne traduit que ce qu'il y a dessous. Déplace-le par sa barre, agrandis-le par ses bords ou ses coins. L'intérieur laisse passer les clics vers l'application en dessous. La barre a un bouton pause/reprise et un bouton pour quitter, et affiche les messages. La loupe retient sa place d'un lancement à l'autre ; à la première ouverture, elle se place en bas de l'écran, là où s'affichent les sous-titres et les dialogues.

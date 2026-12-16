@@ -39,6 +39,8 @@ pub fn relaunch() -> Result<()> {
     let exe = std::env::current_exe().context("chemin de l'exécutable")?;
     Command::new(exe)
         .args(std::env::args_os().skip(1))
+        // Les langues viennent d'être réglées : pas de menu de lancement.
+        .env("OSTRANSLATOR_NO_LAUNCHER", "1")
         .spawn()
         .context("redémarrage d'OSTranslator")?;
     Ok(())

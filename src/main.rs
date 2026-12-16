@@ -4,6 +4,7 @@
 mod capture;
 mod config;
 mod disk_cache;
+mod langdetect;
 mod live;
 mod local_server;
 mod ocr;

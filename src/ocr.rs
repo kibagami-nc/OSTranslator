@@ -8,11 +8,14 @@ use image::{
     imageops,
 };
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::config::OcrConfig;
+use crate::langdetect::Detector;
 use crate::preprocess::{self, PAD, auto_scale, prepare};
 use crate::textfix;
+use crate::translate::tesseract_lang;
 
 /// Hauteur de ligne supposée tant qu'aucun texte n'a été lu.
 const INITIAL_LINE_HEIGHT: f32 = 18.0;
@@ -46,9 +49,22 @@ pub struct TextBlock {
     pub line_height: f32,
 }
 
+/// Langue de l'OCR choisie d'après le texte lu (`source_lang = "auto"`).
+#[derive(Default)]
+struct AutoLanguage {
+    detector: Detector,
+    /// Modèles Tesseract installés (rempli par `check`).
+    installed: Vec<String>,
+    /// Langues demandées à Tesseract pour la prochaine lecture.
+    active: String,
+    /// Langues détectées mais non installées, déjà signalées.
+    warned: Vec<String>,
+}
+
 pub struct Tesseract {
     path: String,
     languages: String,
+    auto: Option<Mutex<AutoLanguage>>,
     psm: u8,
     min_conf: f32,
     /// 0 = automatique (selon la hauteur des lignes déjà lues).
@@ -59,9 +75,16 @@ pub struct Tesseract {
 
 impl Tesseract {
     pub fn new(cfg: &OcrConfig, languages: String) -> Self {
+        let auto = (languages == "auto").then(|| {
+            Mutex::new(AutoLanguage {
+                active: "eng".into(),
+                ..Default::default()
+            })
+        });
         Self {
             path: cfg.tesseract_path.clone(),
             languages,
+            auto,
             psm: cfg.psm,
             min_conf: cfg.min_confidence,
             upscale: if cfg.upscale <= 0.0 {
@@ -100,8 +123,15 @@ impl Tesseract {
             })?;
         let listing = String::from_utf8_lossy(&out.stdout);
         let installed: Vec<&str> = listing.lines().skip(1).map(str::trim).collect();
-        let missing: Vec<&str> = self
-            .languages
+        if let Some(auto) = &self.auto {
+            auto.lock().unwrap().installed = installed.iter().map(|s| s.to_string()).collect();
+        }
+        let wanted = if self.auto.is_some() {
+            "eng"
+        } else {
+            &self.languages
+        };
+        let missing: Vec<&str> = wanted
             .split('+')
             .filter(|l| !installed.contains(l))
             .collect();
@@ -144,15 +174,28 @@ impl Tesseract {
     }
 
     pub fn recognize(&self, img: &RgbaImage) -> Result<Vec<TextBlock>> {
+        let blocks = self.recognize_once(img)?;
+        // Langue détectée à l'instant : relecture avec le bon modèle (accents...).
+        if self.detect_language(&blocks) {
+            return self.recognize_once(img);
+        }
+        Ok(blocks)
+    }
+
+    fn recognize_once(&self, img: &RgbaImage) -> Result<Vec<TextBlock>> {
         let (w, h) = img.dimensions();
         let scale = self.scale_for(w, h);
         let gray = imageops::grayscale(img);
-        let mut scored = self.run(&prepare(&gray, scale), scale)?;
+        let languages = match &self.auto {
+            Some(a) => a.lock().unwrap().active.clone(),
+            None => self.languages.clone(),
+        };
+        let mut scored = self.run(&prepare(&gray, scale), scale, &languages)?;
         // Sous-titres cerclés de noir : Tesseract voit le contour plutôt que les lettres.
         // Seconde lecture sur le seul texte clair ; elle remplace la première là où
         // elle est plus sûre d'elle.
         if preprocess::outlined_text_likely(&gray) {
-            let extra = self.run(&preprocess::bright_text(&gray, scale), scale)?;
+            let extra = self.run(&preprocess::bright_text(&gray, scale), scale, &languages)?;
             scored = merge_passes(scored, extra);
         }
         let blocks: Vec<TextBlock> = scored.into_iter().map(|(b, _)| b).collect();
@@ -162,11 +205,50 @@ impl Tesseract {
 
     /// Lance Tesseract sur une image préparée (agrandie de `scale`, marge `PAD`) et
     /// ramène les blocs en pixels de l'image d'origine.
-    fn run(&self, prepared: &GrayImage, scale: f32) -> Result<Vec<(TextBlock, f32)>> {
+    /// En mode automatique, passe au modèle Tesseract de la langue détectée.
+    /// Vrai si le modèle vient de changer.
+    fn detect_language(&self, blocks: &[TextBlock]) -> bool {
+        let Some(auto) = &self.auto else { return false };
+        let mut a = auto.lock().unwrap();
+        let Some(iso) = a.detector.observe(blocks.iter().map(|b| b.text.as_str())) else {
+            return false;
+        };
+        let model = tesseract_lang(iso);
+        let wanted = match model {
+            "eng" => "eng".to_string(),
+            // Les modèles latins lisent aussi l'anglais ; les autres écritures non.
+            "fra" | "deu" | "spa" | "ita" | "por" | "nld" | "pol" | "tur" | "vie" | "ind" => {
+                model.to_string()
+            }
+            other => format!("{other}+eng"),
+        };
+        if wanted == a.active {
+            return false;
+        }
+        if a.installed.is_empty() || a.installed.iter().any(|l| l == model) {
+            tracing::info!("langue détectée : {iso}, OCR avec le modèle {wanted}");
+            a.active = wanted;
+            return true;
+        } else if !a.warned.iter().any(|l| l == model) {
+            tracing::warn!(
+                "langue détectée : {iso}, mais le modèle Tesseract `{model}` n'est pas installé \
+                 (paquet tesseract-ocr-{model} sous Linux)"
+            );
+            a.warned.push(model.to_string());
+        }
+        false
+    }
+
+    fn run(
+        &self,
+        prepared: &GrayImage,
+        scale: f32,
+        languages: &str,
+    ) -> Result<Vec<(TextBlock, f32)>> {
         let png = encode_gray_png(prepared)?;
         let mut child = self
             .command()
-            .args(["stdin", "stdout", "-l", &self.languages, "--psm"])
+            .args(["stdin", "stdout", "-l", languages, "--psm"])
             .arg(self.psm.to_string())
             .arg("tsv")
             .stdin(Stdio::piped())

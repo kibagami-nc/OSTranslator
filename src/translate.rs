@@ -392,6 +392,8 @@ pub fn tesseract_lang(iso: &str) -> &'static str {
         "vi" => "vie",
         "th" => "tha",
         "id" => "ind",
+        // Détectée d'après le texte lu (voir `langdetect`).
+        "auto" | "" => "auto",
         _ => "eng",
     }
 }
@@ -472,6 +474,7 @@ mod tests {
     fn tesseract_language_mapping() {
         assert_eq!(tesseract_lang("zh"), "chi_sim");
         assert_eq!(tesseract_lang("en-US"), "eng");
-        assert_eq!(tesseract_lang("auto"), "eng");
+        assert_eq!(tesseract_lang("auto"), "auto");
+        assert_eq!(tesseract_lang("xx"), "eng");
     }
 }

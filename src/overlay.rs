@@ -228,7 +228,7 @@ impl eframe::App for OverlayApp {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
-            egui::Id::new("ostranslator-overlay"),
+            egui::Id::unique("ostranslator"),
         ));
 
         self.region_selection(&ctx, &painter, screen, ppp);

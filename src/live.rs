@@ -35,6 +35,8 @@ const FULL_PASS_FRACTION: f64 = 0.5;
 const SETTLING: Duration = Duration::from_millis(500);
 /// Pause après une erreur d'OCR ou de traduction avant de réessayer.
 const ERROR_BACKOFF: Duration = Duration::from_secs(3);
+/// Immobilité (sans relecture en attente) au-delà de laquelle la capture passe à `idle_fps`.
+const IDLE_AFTER: Duration = Duration::from_secs(2);
 
 pub struct LiveEngine {
     pub monitor_index: usize,
@@ -57,7 +59,15 @@ pub struct LiveEngine {
 struct Source {
     kind: Kind,
     period: Duration,
+    /// Période réduite quand l'écran est immobile (`capture.idle_fps`) ; jamais en rejeu.
+    idle_period: Option<Duration>,
+    /// Écran immobile : cadence `idle_period`.
+    slow: bool,
     next_at: Instant,
+}
+
+fn period_for(fps: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64)
 }
 
 enum Kind {
@@ -75,7 +85,7 @@ enum Kind {
 }
 
 impl Source {
-    fn open_screen(index: usize, fps: u32) -> Result<Source> {
+    fn open_screen(index: usize, fps: u32, idle_fps: u32) -> Result<Source> {
         let (monitor, info) = capture::select_monitor(Some(index))?;
         let recorder = capture::open_stream(&monitor, fps)?;
         Ok(Source {
@@ -84,7 +94,9 @@ impl Source {
                 size: (info.width, info.height),
                 recorder,
             },
-            period: Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64),
+            period: period_for(fps),
+            idle_period: (idle_fps > 0 && idle_fps < fps).then(|| period_for(idle_fps)),
+            slow: false,
             next_at: Instant::now(),
         })
     }
@@ -96,8 +108,17 @@ impl Source {
                 next: 0,
                 current: None,
             },
-            period: Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64),
+            period: period_for(fps),
+            idle_period: None,
+            slow: false,
             next_at: Instant::now(),
+        }
+    }
+
+    fn current_period(&self) -> Duration {
+        match self.idle_period {
+            Some(p) if self.slow => p,
+            _ => self.period,
         }
     }
 
@@ -106,7 +127,7 @@ impl Source {
         if self.next_at > now {
             std::thread::sleep(self.next_at - now);
         }
-        self.next_at = (self.next_at + self.period).max(Instant::now());
+        self.next_at = (self.next_at + self.current_period()).max(Instant::now());
     }
 
     /// Image suivante, ou `None` si rien de neuf pendant une période.
@@ -425,7 +446,11 @@ impl LiveEngine {
                     );
                     (e.wake)();
                 }
-                match Source::open_screen(e.monitor_index, e.cfg.capture.fps) {
+                match Source::open_screen(
+                    e.monitor_index,
+                    e.cfg.capture.fps,
+                    e.cfg.capture.idle_fps,
+                ) {
                     Ok(s) => source = Some(s),
                     Err(err) => {
                         e.shared
@@ -443,6 +468,15 @@ impl LiveEngine {
                 e.shared.quit.store(true, Ordering::SeqCst);
                 break;
             }
+            // Écran immobile et rien à relire : cadence réduite jusqu'au prochain changement.
+            let slow = idle && e.last_motion.elapsed() >= IDLE_AFTER;
+            if slow != src.slow && src.idle_period.is_some() {
+                tracing::debug!(
+                    "capture : cadence {}",
+                    if slow { "réduite" } else { "normale" }
+                );
+            }
+            src.slow = slow;
             match src.next_frame(idle) {
                 Ok(Some((img, label))) => {
                     if label.is_some() {
@@ -571,6 +605,9 @@ impl Engine {
     fn on_frame(&mut self, img: RgbaImage) {
         let now = Instant::now();
         let img = self.crop(img);
+        if self.unchanged(&img) {
+            return;
+        }
         let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
         let mask = self.mask();
 
@@ -611,6 +648,29 @@ impl Engine {
 
         self.prev = Some(gray.clone());
         self.latest = Some((Arc::new(img), gray));
+    }
+
+    /// Image identique à la précédente (écran immobile) : la comparaison des octets coûte
+    /// bien moins que la conversion en gris. Seule la comparaison avec la référence est
+    /// refaite (elle a pu changer, ou le masque) ; le reste donnerait le même résultat.
+    fn unchanged(&mut self, img: &RgbaImage) -> bool {
+        let (Some(prev), Some((last, _))) = (&self.prev, &self.latest) else {
+            return false;
+        };
+        if self.retrack || prev.w == 0 || prev.h == 0 || **last != *img {
+            return false;
+        }
+        let differs = match &self.reference {
+            Some(r) => DiffGrid::compute(r, prev, &self.mask())
+                .is_none_or(|d| !self.significant(d.regions()).is_empty()),
+            None => true,
+        };
+        if differs {
+            self.pending_since.get_or_insert(Instant::now());
+        } else {
+            self.pending_since = None;
+        }
+        true
     }
 
     /// Retire les anciennes traductions gardées pendant une relecture qui a échoué.

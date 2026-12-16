@@ -107,6 +107,7 @@ Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 - `ocr.upscale` : `0` (par défaut) choisit l'agrandissement d'après la taille du texte déjà lu ; `2.0` force un agrandissement fixe.
 - `capture.region` (ou `--region X,Y,L,H`) : ne traduit qu'une partie de l'écran, en pixels relatifs à l'écran. Moins de CPU et des relectures plus rapides, idéal pour les sous-titres d'un jeu ou d'une vidéo. La zone est encadrée quelques secondes au démarrage. Mode direct uniquement.
 - `capture.fps` : images par seconde du mode direct (15). 20 à 30 rend le suivi plus fluide, au prix d'un peu de CPU.
+- `capture.idle_fps` : cadence réduite (4) quand l'écran est immobile depuis 2 s et que rien n'est à relire ; retour à `capture.fps` dès le premier changement. `0` = toujours `capture.fps`.
 - `capture.settle_ms` / `capture.max_wait_ms` : délai d'immobilité avant relecture, et délai maximal si l'écran bouge en continu (vidéo sous-titrée : baisser `max_wait_ms`).
 - `capture.track_radius` : distance maximale (pixels) qu'un texte peut parcourir d'une image à l'autre en restant suivi.
 - `capture.mode` : `auto`, `exclude` (Windows) ou `hide`.

@@ -883,8 +883,17 @@ mod perf {
                 let _ = t.track(&gb, (0, 37), None, 240);
             }
             let t_track = t2.elapsed();
+            // Mode direct, écran immobile : image comparée octet par octet à la précédente.
+            let same = a.clone();
+            let t3 = std::time::Instant::now();
+            let mut eq = false;
+            for _ in 0..n {
+                eq = std::hint::black_box(&a) == std::hint::black_box(&same);
+            }
+            let t_same = t3.elapsed() / n;
+            assert!(eq);
             eprintln!(
-                "{w}x{h} f={f} : gris {t_gray:?}, diff {t_diff:?} ({} zone), suivi pire cas 20 blocs {t_track:?}",
+                "{w}x{h} f={f} : gris {t_gray:?}, diff {t_diff:?} ({} zone), suivi pire cas 20 blocs {t_track:?}, image identique {t_same:?}",
                 regions.len()
             );
         }

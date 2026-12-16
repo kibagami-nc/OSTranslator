@@ -54,6 +54,9 @@ threads = 0
 # les zones modifiées sont relues. false = une passe complète toutes les interval_ms.
 live = true
 fps = 15
+# Cadence réduite quand l'écran est immobile depuis 2 s et que rien n'est à relire
+# (moins de CPU) ; retour à fps dès le premier changement. 0 = toujours fps.
+idle_fps = 4
 # Temps d'immobilité avant de relire l'écran, et délai maximal si l'écran bouge sans arrêt.
 settle_ms = 150
 max_wait_ms = 800

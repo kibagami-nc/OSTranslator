@@ -184,6 +184,10 @@ pub struct CaptureConfig {
     pub live: bool,
     /// Images capturées par seconde en mode direct.
     pub fps: u32,
+    /// Images par seconde quand l'écran est immobile depuis quelques secondes et que rien
+    /// n'est à relire (économise le CPU) ; la cadence `fps` revient au premier changement.
+    /// 0 = toujours `fps`.
+    pub idle_fps: u32,
     /// L'écran doit rester immobile ce temps avant de relancer l'OCR (évite de lire en plein défilement).
     pub settle_ms: u64,
     /// Si l'écran ne se stabilise jamais (vidéo, animation), OCR forcé après ce délai.
@@ -211,6 +215,7 @@ impl Default for CaptureConfig {
             region: None,
             live: true,
             fps: 15,
+            idle_fps: 4,
             settle_ms: 150,
             max_wait_ms: 800,
             track_radius: 240,
@@ -474,6 +479,7 @@ mod tests {
         assert_eq!(parsed.overlay.hotkey_region, def.overlay.hotkey_region);
         assert_eq!(parsed.capture.live, def.capture.live);
         assert_eq!(parsed.capture.fps, def.capture.fps);
+        assert_eq!(parsed.capture.idle_fps, def.capture.idle_fps);
         assert_eq!(parsed.capture.settle_ms, def.capture.settle_ms);
         assert_eq!(parsed.capture.max_wait_ms, def.capture.max_wait_ms);
         assert_eq!(parsed.capture.track_radius, def.capture.track_radius);

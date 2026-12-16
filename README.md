@@ -71,6 +71,7 @@ ostranslator --init-config
 DEEPL_API_KEY=xxx:fx ostranslator --target fr
 
 # Autres options
+ostranslator --settings                   # fenêtre de réglages
 ostranslator --list-monitors              # liste les écrans
 ostranslator --monitor 1 --source ja      # écran 1, texte japonais
 ostranslator --region 0,800,1920,280      # seulement une bande de l'écran (sous-titres)
@@ -90,6 +91,12 @@ Raccourcis globaux (configurables) :
 | `Ctrl+Alt+Q` | quitter |
 
 Logs détaillés : `RUST_LOG=ostranslator=debug`.
+
+## Icône et réglages
+
+Pendant la traduction, une icône dans la barre système donne accès à : « Traduction active » (pause/reprise, aussi au clic gauche sur l'icône), « Choisir la zone à traduire », « Réglages… » et « Quitter ». Sous Linux, elle utilise le protocole StatusNotifierItem : KDE, XFCE, Cinnamon et GNOME avec l'extension AppIndicator (présente par défaut sur Ubuntu) l'affichent. Sans barre compatible, l'application fonctionne normalement avec les raccourcis.
+
+`ostranslator --settings` (ou « Réglages… » dans l'icône) ouvre une fenêtre de réglages (traduction, capture, OCR, affichage, raccourcis) qui édite le fichier de configuration (`--config` pour en choisir un autre). L'enregistrement conserve les commentaires du fichier ; s'il n'existe pas encore, il est créé à partir de la config exemple. Les raccourcis invalides sont signalés en rouge et bloquent l'enregistrement. Ouverte depuis l'icône, l'overlay redémarre à la fermeture de la fenêtre si des réglages ont été enregistrés ; lancée à la main, les changements s'appliquent au prochain lancement.
 
 ## Configuration
 

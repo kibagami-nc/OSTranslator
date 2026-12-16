@@ -23,6 +23,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
+toml_edit = "0.25"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 winit = { version = "0.30.13", default-features = false, features = ["x11"] }
@@ -33,6 +34,9 @@ xcap = "0.10.1"
 ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screencast"] }
 pipewire = "0.10.1"
 pollster = "1.0.3"
+# Icône de barre système (StatusNotifierItem).
+ksni = { version = "0.3.9", features = ["blocking"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+tray-icon = { version = "0.28.0", default-features = false }

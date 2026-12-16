@@ -287,6 +287,163 @@ pub fn write_example(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Enregistre la config en conservant les commentaires du fichier existant.
+///
+/// Les valeurs sont remplacées une à une dans le document d'origine (la décoration :
+/// commentaires, espaces, est gardée), les clés devenues `None` sont supprimées.
+/// Sans fichier existant, on part de la config exemple pour garder ses commentaires d'aide.
+/// Écriture atomique : fichier temporaire dans le même dossier, puis renommage.
+pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => EXAMPLE_CONFIG.to_string(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("lecture impossible : {}", path.display()));
+        }
+    };
+    let text = merge_into(&existing, cfg)
+        .with_context(|| format!("config invalide : {}", path.display()))?;
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("création impossible : {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .context("chemin de configuration sans nom de fichier")?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::Error::new(e).context(format!("écriture impossible : {}", path.display()))
+    })
+}
+
+/// Fusionne `cfg` dans le document TOML `existing` et renvoie le texte obtenu.
+fn merge_into(existing: &str, cfg: &Config) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = existing.parse()?;
+    let mut new: toml_edit::DocumentMut = toml::to_string(cfg)?.parse()?;
+    shorten_floats(new.as_table_mut());
+    merge_table(doc.as_table_mut(), new.as_table(), 0);
+    Ok(doc.to_string())
+}
+
+/// Les champs `f32` passent par `f64` à la sérialisation (0.003 devient 0.003000000026…) :
+/// on revient à l'écriture la plus courte du `f32`.
+fn shorten_floats(table: &mut toml_edit::Table) {
+    fn value(v: &mut toml_edit::Value) {
+        match v {
+            toml_edit::Value::Float(f) => {
+                let short = (*f.value() as f32)
+                    .to_string()
+                    .parse()
+                    .unwrap_or(*f.value());
+                *v = toml_edit::Value::from(short);
+            }
+            toml_edit::Value::InlineTable(t) => t.iter_mut().for_each(|(_, v)| value(v)),
+            toml_edit::Value::Array(a) => a.iter_mut().for_each(value),
+            _ => {}
+        }
+    }
+    for (_, item) in table.iter_mut() {
+        match item {
+            toml_edit::Item::Value(v) => value(v),
+            toml_edit::Item::Table(t) => shorten_floats(t),
+            _ => {}
+        }
+    }
+}
+
+/// `depth` 0 = racine (les tables y sont des sections `[x]`) ; plus bas, les tables
+/// imbriquées (`region`) sont écrites en ligne.
+fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table, depth: usize) {
+    // Clés disparues (Option à None) : supprimées, leurs commentaires restent en place.
+    let gone: Vec<String> = old
+        .iter()
+        .map(|(k, _)| k.to_string())
+        .filter(|k| !new.contains_key(k))
+        .collect();
+    for key in gone {
+        remove_keep_comments(old, &key);
+    }
+
+    for (key, item) in new.iter() {
+        match (old.get_mut(key), item) {
+            (Some(toml_edit::Item::Table(o)), toml_edit::Item::Table(n)) => {
+                merge_table(o, n, depth + 1)
+            }
+            (
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(o))),
+                toml_edit::Item::Table(n),
+            ) => {
+                let mut sub = o.clone().into_table();
+                merge_table(&mut sub, n, depth + 1);
+                let decor = o.decor().clone();
+                *o = sub.into_inline_table();
+                *o.decor_mut() = decor;
+            }
+            (Some(toml_edit::Item::Value(o)), toml_edit::Item::Value(n)) => {
+                let decor = o.decor().clone();
+                *o = n.clone();
+                *o.decor_mut() = decor;
+            }
+            (_, toml_edit::Item::Table(n)) if depth > 0 => {
+                let mut inline = n.clone().into_inline_table();
+                inline.fmt();
+                insert_or_replace(old, key, toml_edit::Item::Value(inline.into()));
+            }
+            (_, n) => insert_or_replace(old, key, n.clone()),
+        }
+    }
+}
+
+fn insert_or_replace(table: &mut toml_edit::Table, key: &str, item: toml_edit::Item) {
+    match table.get_mut(key) {
+        Some(slot) => *slot = item,
+        None => {
+            table.insert(key, item);
+        }
+    }
+}
+
+/// Retire `key` de la table ; les commentaires qui la précédaient sont rattachés à la
+/// clé suivante (la valeur n'est pas recopiée : elle peut être une clé API).
+/// Dernière clé de la table : ses commentaires disparaissent avec elle.
+fn remove_keep_comments(table: &mut toml_edit::Table, key: &str) {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    let next = keys
+        .iter()
+        .position(|k| k == key)
+        .and_then(|i| keys.get(i + 1).cloned());
+    let prefix = table
+        .key(key)
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
+    table.remove(key);
+    if let Some(next) = next
+        && let Some(mut k) = table.key_mut(&next)
+    {
+        let old_prefix = k
+            .leaf_decor()
+            .prefix()
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_string();
+        k.leaf_decor_mut()
+            .set_prefix(format!("{prefix}{old_prefix}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +505,140 @@ mod tests {
     fn engine_names_are_lowercase() {
         let cfg: Config = toml::from_str("[translate]\nengine = \"libretranslate\"\n").unwrap();
         assert_eq!(cfg.translate.engine, Engine::Libretranslate);
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ostranslator-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("sous-dossier").join("config.toml")
+    }
+
+    #[test]
+    fn save_round_trip_keeps_values() {
+        let path = temp_path("roundtrip");
+        let mut cfg = Config::default();
+        cfg.translate.engine = Engine::Deepl;
+        cfg.translate.target_lang = "ja".into();
+        cfg.translate.api_key = Some("clé-secrète".into());
+        cfg.capture.monitor = Some(1);
+        cfg.capture.fps = 24;
+        cfg.capture.mode = CaptureMode::Hide;
+        cfg.capture.change_threshold = 0.005;
+        cfg.ocr.languages = Some("eng+jpn".into());
+        cfg.ocr.upscale = 1.7;
+        cfg.overlay.background_opacity = 0.73;
+        cfg.overlay.hotkey_toggle = "Ctrl+Shift+P".into();
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("change_threshold = 0.005\n"), "{text}");
+        assert!(text.contains("background_opacity = 0.73\n"), "{text}");
+
+        let back = load(Some(&path)).unwrap();
+        assert_eq!(back.translate.engine, Engine::Deepl);
+        assert_eq!(back.translate.target_lang, "ja");
+        assert_eq!(back.translate.api_key.as_deref(), Some("clé-secrète"));
+        assert_eq!(back.capture.monitor, Some(1));
+        assert_eq!(back.capture.fps, 24);
+        assert_eq!(back.capture.mode, CaptureMode::Hide);
+        assert_eq!(back.capture.change_threshold, 0.005);
+        assert_eq!(back.ocr.languages.as_deref(), Some("eng+jpn"));
+        assert_eq!(back.ocr.upscale, 1.7);
+        assert_eq!(back.overlay.background_opacity, 0.73);
+        assert_eq!(back.overlay.hotkey_toggle, "Ctrl+Shift+P");
+        // Pas de fichier temporaire oublié.
+        let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(entries, 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn save_keeps_comments() {
+        let path = temp_path("comments");
+        // Fichier absent : on part de l'exemple, commentaires d'aide compris.
+        let mut cfg = Config::default();
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# libretranslate | deepl | debug"));
+        assert!(text.contains("# auto | exclude | hide"));
+
+        std::fs::write(
+            &path,
+            "# en-tête perso\n[translate]\n# ma langue préférée\ntarget_lang = \"de\" # fin de ligne\n",
+        )
+        .unwrap();
+        cfg.translate.target_lang = "es".into();
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# en-tête perso\n[translate]\n# ma langue préférée\n"));
+        assert!(
+            text.contains("target_lang = \"es\" # fin de ligne\n"),
+            "{text}"
+        );
+        assert_eq!(load(Some(&path)).unwrap().translate.target_lang, "es");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn save_none_removes_key() {
+        let path = temp_path("none");
+        let mut cfg = Config::default();
+        cfg.translate.api_key = Some("abc".into());
+        cfg.capture.monitor = Some(2);
+        save(&path, &cfg).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("api_key = \"abc\"")
+        );
+
+        cfg.translate.api_key = None;
+        cfg.capture.monitor = None;
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.lines().any(|l| l.starts_with("api_key")), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("monitor")), "{text}");
+        // Le commentaire qui précédait la clé est conservé.
+        assert!(text.contains("# Clé API (ou variable d'environnement"));
+        let back = load(Some(&path)).unwrap();
+        assert_eq!(back.translate.api_key, None);
+        assert_eq!(back.capture.monitor, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn save_region_as_inline_table() {
+        let path = temp_path("region");
+        let mut cfg = Config::default();
+        let region = Region {
+            x: 10,
+            y: 800,
+            w: 1920,
+            h: 280,
+        };
+        cfg.capture.region = Some(region);
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[capture.region]"), "{text}");
+        assert!(
+            text.contains("region = { x = 10, y = 800, w = 1920, h = 280 }"),
+            "{text}"
+        );
+        assert_eq!(load(Some(&path)).unwrap().capture.region, Some(region));
+
+        // Modification d'une zone déjà écrite en ligne.
+        cfg.capture.region = Some(Region { x: 0, ..region });
+        save(&path, &cfg).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[capture.region]"), "{text}");
+        assert_eq!(
+            load(Some(&path)).unwrap().capture.region,
+            Some(Region { x: 0, ..region })
+        );
+
+        cfg.capture.region = None;
+        save(&path, &cfg).unwrap();
+        assert_eq!(load(Some(&path)).unwrap().capture.region, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 }

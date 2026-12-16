@@ -9,7 +9,9 @@ mod ocr;
 mod overlay;
 mod pipeline;
 mod platform;
+mod settings;
 mod translate;
+mod tray;
 mod vision;
 #[cfg(target_os = "linux")]
 mod wayland_stream;
@@ -46,6 +48,10 @@ struct Cli {
     /// Liste les écrans détectés puis quitte
     #[arg(long)]
     list_monitors: bool,
+
+    /// Ouvre la fenêtre de réglages
+    #[arg(long)]
+    settings: bool,
 
     /// Capture l'écran une fois, affiche les traductions dans le terminal et quitte
     #[arg(long)]
@@ -133,6 +139,21 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if cli.settings {
+        let path = cli
+            .config
+            .clone()
+            .or_else(config::default_path)
+            .context("dossier de configuration introuvable, utilise --config")?;
+        // Fichier absent (même passé par --config) : réglages par défaut, créé à l'enregistrement.
+        let cfg = if path.exists() {
+            config::load(Some(&path))?
+        } else {
+            Config::default()
+        };
+        return settings::run(path, cfg);
+    }
+
     let mut cfg = config::load(cli.config.as_deref())?;
     apply_overrides(&mut cfg, &cli);
 
@@ -188,8 +209,13 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    tray::set_config_path(cli.config.clone());
     let result = overlay::run(cfg, info, processor);
+    // Arrête le serveur local avant une éventuelle relance (le port doit être libre).
     drop(server);
+    if result.is_ok() && tray::restart_requested() {
+        tray::relaunch()?;
+    }
     result
 }
 

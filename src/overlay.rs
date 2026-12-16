@@ -47,6 +47,7 @@ pub struct OverlayApp {
     capturing_mouse: bool,
     drag_start: Option<Pos2>,
     _hotkeys: Option<GlobalHotKeyManager>,
+    _tray: Option<crate::tray::Tray>,
 }
 
 impl OverlayApp {
@@ -492,6 +493,10 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 }
             };
 
+            let tray = crate::tray::spawn(shared_app.clone(), cc.egui_ctx.clone())
+                .inspect_err(|e| tracing::warn!("icône de barre système indisponible : {e:#}"))
+                .ok();
+
             let ctx = cc.egui_ctx.clone();
             let handle = if cfg.capture.live {
                 LiveEngine {
@@ -527,6 +532,7 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 capturing_mouse: false,
                 drag_start: None,
                 _hotkeys: hotkeys,
+                _tray: tray,
             }))
         }),
     )

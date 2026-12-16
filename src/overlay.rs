@@ -235,7 +235,17 @@ impl eframe::App for OverlayApp {
         self.region_selection(&ctx, &painter, screen, ppp);
 
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let blocks = self.shared.state.lock().unwrap().blocks.clone();
+        // Un texte resté identique après traduction n'est pas redessiné par-dessus lui-même.
+        let blocks: Vec<RenderBlock> = self
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .blocks
+            .iter()
+            .filter(|b| !b.is_untranslated())
+            .cloned()
+            .collect();
         let animating = self.step(&blocks, dt);
         let mut drawn = Vec::with_capacity(self.shown.len() + 1);
         let mut order: Vec<&Shown> = self.shown.values().collect();

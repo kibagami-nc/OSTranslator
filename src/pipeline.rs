@@ -212,6 +212,20 @@ impl Processor {
     }
 }
 
+impl RenderBlock {
+    /// Traduction identique au texte lu (déjà dans la langue cible, nom propre) :
+    /// la dessiner par-dessus l'original n'apporte rien.
+    pub fn is_untranslated(&self) -> bool {
+        let key = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        key(&self.text) == key(&self.source)
+    }
+}
+
 fn render_block(img: &RgbaImage, b: &TextBlock, text: String, id: u64) -> RenderBlock {
     let bg = border_color(img, b);
     RenderBlock {
@@ -385,6 +399,25 @@ impl Worker {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn untranslated_block_is_detected() {
+        let block = |source: &str, text: &str| RenderBlock {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            line_height: 10.0,
+            source: source.into(),
+            text: text.into(),
+            bg: [0; 3],
+            fg: [255; 3],
+        };
+        assert!(block("Voulez-vous quitter ?", "Voulez-vous quitter?").is_untranslated());
+        assert!(block("Netflix", "netflix").is_untranslated());
+        assert!(!block("Press any key", "Appuyez sur une touche").is_untranslated());
+    }
 
     #[test]
     fn border_color_samples_surroundings() {

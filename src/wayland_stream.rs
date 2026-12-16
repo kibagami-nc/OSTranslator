@@ -135,27 +135,27 @@ pub fn to_rgba(
         match layout {
             PixelLayout::Rgba => out.extend_from_slice(line),
             PixelLayout::Rgbx => {
-                for p in line.chunks_exact(4) {
+                for p in line.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
             }
             PixelLayout::Bgra => {
-                for p in line.chunks_exact(4) {
+                for p in line.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
                 }
             }
             PixelLayout::Bgrx => {
-                for p in line.chunks_exact(4) {
+                for p in line.as_chunks::<4>().0 {
                     out.extend_from_slice(&[p[2], p[1], p[0], 255]);
                 }
             }
             PixelLayout::Rgb => {
-                for p in line.chunks_exact(3) {
+                for p in line.as_chunks::<3>().0 {
                     out.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
             }
             PixelLayout::Bgr => {
-                for p in line.chunks_exact(3) {
+                for p in line.as_chunks::<3>().0 {
                     out.extend_from_slice(&[p[2], p[1], p[0], 255]);
                 }
             }

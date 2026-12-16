@@ -35,6 +35,9 @@ const FULL_PASS_FRACTION: f64 = 0.5;
 const SETTLING: Duration = Duration::from_millis(500);
 /// Pause après une erreur d'OCR ou de traduction avant de réessayer.
 const ERROR_BACKOFF: Duration = Duration::from_secs(3);
+/// Mode hide : l'intervalle des relectures périodiques monte au plus à
+/// `hide_refresh_ms` × ce facteur quand rien ne change.
+const REFRESH_BACKOFF_MAX: u32 = 8;
 /// Immobilité (sans relecture en attente) au-delà de laquelle la capture passe à `idle_fps`.
 const IDLE_AFTER: Duration = Duration::from_secs(2);
 
@@ -350,6 +353,12 @@ struct Engine {
     last_motion: Instant,
     pending_since: Option<Instant>,
     last_clean: Instant,
+    /// Mode hide : intervalle actuel des relectures périodiques. Il double à chaque
+    /// relecture qui ne trouve rien de neuf (moins d'effacements de l'overlay) et revient
+    /// à `hide_refresh_ms` au premier changement.
+    refresh_every: Duration,
+    /// La relecture en préparation vient de l'intervalle périodique.
+    periodic: bool,
     busy: bool,
     retry_at: Option<Instant>,
     /// Des blocs viennent d'arriver de l'OCR : les recaler sur l'image courante.
@@ -375,6 +384,7 @@ impl LiveEngine {
         let threads = self.config.ocr.worker_threads();
         let (job_tx, done_rx) = spawn_ocr(self.processor, threads, self.wake.clone());
         let now = Instant::now();
+        let refresh = Duration::from_millis(self.config.capture.hide_refresh_ms);
         let mut e = Engine {
             monitor_index: self.monitor_index,
             shared: self.shared,
@@ -389,6 +399,8 @@ impl LiveEngine {
             last_motion: now,
             pending_since: None,
             last_clean: now,
+            refresh_every: refresh,
+            periodic: false,
             busy: false,
             retry_at: None,
             retrack: false,
@@ -617,6 +629,7 @@ impl Engine {
             None => true,
         };
         if moved {
+            self.reset_refresh();
             self.last_motion = now;
         }
 
@@ -671,6 +684,10 @@ impl Engine {
             self.pending_since = None;
         }
         true
+    }
+
+    fn reset_refresh(&mut self) {
+        self.refresh_every = Duration::from_millis(self.cfg.capture.hide_refresh_ms);
     }
 
     /// Retire les anciennes traductions gardées pendant une relecture qui a échoué.
@@ -757,10 +774,10 @@ impl Engine {
         if self.hide_mode
             && self.cfg.capture.hide_refresh_ms > 0
             && !self.tracked.is_empty()
-            && now.duration_since(self.last_clean)
-                >= Duration::from_millis(self.cfg.capture.hide_refresh_ms)
+            && now.duration_since(self.last_clean) >= self.refresh_every
             && self.pending_since.is_none()
         {
+            self.periodic = true;
             self.pending_since = Some(now - Duration::from_millis(self.cfg.capture.max_wait_ms));
         }
         let Some(since) = self.pending_since else {
@@ -814,6 +831,7 @@ impl Engine {
 
     fn make_job(&mut self, src: &Source) -> Option<Job> {
         self.pending_since = None;
+        let periodic = std::mem::take(&mut self.periodic);
         let (frame, gray) = self.clean_frame(src)?;
         let (w, h) = frame.dimensions();
         let full = Rect::new(0, 0, w as i32, h as i32);
@@ -822,8 +840,19 @@ impl Engine {
                 let grid = DiffGrid::compute(r, &gray, &[])?;
                 let regions = self.significant(grid.regions());
                 if regions.is_empty() {
+                    if periodic {
+                        // Rien de neuf sous les traductions : on espace les effacements.
+                        let max = Duration::from_millis(self.cfg.capture.hide_refresh_ms)
+                            * REFRESH_BACKOFF_MAX;
+                        self.refresh_every = (self.refresh_every * 2).min(max);
+                        tracing::debug!(
+                            "relecture périodique sans changement, prochaine dans {:?}",
+                            self.refresh_every
+                        );
+                    }
                     return None;
                 }
+                self.reset_refresh();
                 let blocks: Vec<Rect> = self.tracked.iter().map(Tracked::rect).collect();
                 let crops = vision::plan_crops(&regions, &blocks, w, h);
                 let area: i64 = crops.iter().map(Rect::area).sum();

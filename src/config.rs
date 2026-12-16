@@ -198,6 +198,7 @@ pub struct CaptureConfig {
     /// clignotant, icône animée, compteur de secondes.
     pub min_change_px: u32,
     /// Mode `hide` uniquement : relecture périodique sous les traductions (0 = jamais).
+    /// L'intervalle double tant que rien ne change, jusqu'à 8 fois cette valeur.
     pub hide_refresh_ms: u64,
     /// Intervalle du mode non direct.
     pub interval_ms: u64,

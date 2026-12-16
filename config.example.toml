@@ -66,6 +66,8 @@ track_radius = 240
 # animée, compteur. 0 = tout relire.
 min_change_px = 48
 # Mode hide : relecture périodique du texte caché sous les traductions (0 = jamais).
+# L'intervalle double à chaque relecture sans changement (jusqu'à 8 fois) et revient
+# à cette valeur au premier changement.
 hide_refresh_ms = 2500
 # Mode non direct uniquement.
 interval_ms = 1000

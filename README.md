@@ -19,7 +19,7 @@ Mode direct (par défaut, `capture.live = true`) :
 
 - Le fond de chaque traduction reprend la couleur autour du texte d'origine, avec un texte noir ou blanc selon le contraste.
 - **Windows** : l'overlay est exclu des captures par l'OS (`WDA_EXCLUDEFROMCAPTURE`). Il reste visible en permanence et l'OCR ne relit jamais sa propre traduction.
-- **Linux** : aucun équivalent standard (mode `hide`). Les captures continues contiennent donc l'overlay : les zones qu'il couvre sont ignorées pour détecter les changements, et l'overlay ne s'efface (~120 ms) que pour l'image envoyée à l'OCR, plus une relecture toutes les `hide_refresh_ms` (2,5 s) de ce qui est caché sous les traductions. Le suivi image par image n'est pas possible dans ce mode : après un défilement, les traductions se replacent à la relecture suivante.
+- **Linux** : aucun équivalent standard (mode `hide`). Les captures continues contiennent donc l'overlay : les zones qu'il couvre sont ignorées pour détecter les changements, et l'overlay ne s'efface (~120 ms) que pour l'image envoyée à l'OCR, plus une relecture toutes les `hide_refresh_ms` (2,5 s) de ce qui est caché sous les traductions, espacée jusqu'à 20 s tant que rien ne change. Le suivi image par image n'est pas possible dans ce mode : après un défilement, les traductions se replacent à la relecture suivante.
 
 ## Prérequis
 

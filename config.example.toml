@@ -88,9 +88,14 @@ font_scale = 1.0
 hotkey_toggle = "Ctrl+Alt+T"
 hotkey_quit = "Ctrl+Alt+Q"
 # Choisir la zone à traduire à la souris (glisser ; un simple clic revient à tout l'écran).
+# Sans effet avec la loupe.
 hotkey_region = "Ctrl+Alt+R"
 start_enabled = true
 # Linux : ouvrir l'overlay via X11/XWayland même sous Wayland (recommandé).
 force_x11 = true
 # Glissement et fondu des traductions.
 animate = true
+# Mode direct : loupe, un cadre transparent que l'on déplace (par sa barre) et
+# redimensionne (par ses bords), qui ne traduit que ce qu'il y a dessous. L'intérieur
+# laisse passer les clics. false = couche transparente sur tout l'écran.
+loupe = true

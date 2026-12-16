@@ -366,6 +366,8 @@ struct Engine {
     /// Mode hide : défilement suivi depuis l'envoi de la dernière relecture (zone, décalage),
     /// pour placer ses blocs, lus avant, là où le texte se trouve maintenant.
     job_shift: Option<(Rect, (i32, i32))>,
+    /// La zone traduite a changé pendant la relecture en cours : son résultat est jeté.
+    discard_job: bool,
     prev: Option<Gray>,
     latest: Option<(Arc<RgbaImage>, Gray)>,
     last_motion: Instant,
@@ -415,6 +417,7 @@ impl LiveEngine {
             reference_img: None,
             trail: Vec::new(),
             job_shift: None,
+            discard_job: false,
             prev: None,
             latest: None,
             last_motion: now,
@@ -443,6 +446,11 @@ impl LiveEngine {
                     Ok(done) => {
                         if done.last {
                             e.busy = false;
+                        }
+                        if e.discard_job {
+                            // Coordonnées d'une ancienne zone : inutilisables.
+                            e.discard_job = !done.last;
+                            continue;
                         }
                         if e.shared.enabled.load(Ordering::Relaxed) {
                             e.apply(done);
@@ -618,13 +626,31 @@ impl Engine {
             c = full;
         }
         if self.crop_rect != Some(c) {
-            // Nouvelle zone : on repart de zéro.
-            if self.crop_rect.is_some() {
-                self.tracked.clear();
+            // Nouvelle zone (loupe déplacée ou agrandie) : les traductions restées dedans
+            // sont toujours justes, l'écran dessous n'a pas bougé. On les garde, recalées
+            // dans la nouvelle zone, et on relit tout.
+            if let Some(old) = self.crop_rect {
+                let (dx, dy) = (old.x - c.x, old.y - c.y);
+                let inside = Rect::new(0, 0, c.w, c.h);
+                for t in &mut self.tracked {
+                    t.offset.0 += dx;
+                    t.offset.1 += dy;
+                }
+                self.tracked.retain(|t| {
+                    let r = t.rect();
+                    r.x >= inside.x
+                        && r.y >= inside.y
+                        && r.x + r.w <= inside.x + inside.w
+                        && r.y + r.h <= inside.y + inside.h
+                });
                 self.reference = None;
                 self.reference_img = None;
                 self.trail.clear();
                 self.prev = None;
+                self.job_shift = None;
+                self.discard_job = self.busy;
+                self.crop_rect = Some(c);
+                self.origin = (c.x, c.y);
                 self.publish();
             }
             self.crop_rect = Some(c);

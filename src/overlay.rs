@@ -13,6 +13,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use crate::capture::MonitorInfo;
 use crate::config::{CaptureMode, Config, OverlayConfig, Region};
 use crate::live::LiveEngine;
+use crate::loupe::{self, InputRegion, Loupe};
 use crate::pipeline::{Processor, RenderBlock, Shared, Worker};
 use crate::platform;
 use crate::vision;
@@ -46,6 +47,8 @@ pub struct OverlayApp {
     /// Sélection de zone : l'overlay capte-t-il la souris, et où le glisser a commencé.
     capturing_mouse: bool,
     drag_start: Option<Pos2>,
+    /// Loupe (mode direct) : la fenêtre n'occupe que le cadre déplaçable.
+    loupe: Option<Loupe>,
     _hotkeys: Option<GlobalHotKeyManager>,
     _tray: Option<crate::tray::Tray>,
 }
@@ -219,7 +222,8 @@ impl eframe::App for OverlayApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.shared.hidden_for_capture.load(Ordering::Acquire) {
+        let hidden = self.shared.hidden_for_capture.load(Ordering::Acquire);
+        if hidden && self.loupe.is_none() {
             // `drawn` garde les zones d'avant : la prochaine image peut encore contenir
             // l'overlay, ou pas encore, et elles doivent rester ignorées dans les deux cas.
             return;
@@ -232,7 +236,39 @@ impl eframe::App for OverlayApp {
             egui::Id::unique("ostranslator"),
         ));
 
-        self.region_selection(&ctx, &painter, screen, ppp);
+        // Loupe : le cadre (hors de la zone capturée) reste affiché même pendant une
+        // capture en mode hide ; seules les traductions s'effacent.
+        let mut origin = (0, 0);
+        let mut clip = screen;
+        if let Some(lp) = self.loupe.as_mut() {
+            if self.shared.selecting.swap(false, Ordering::AcqRel) {
+                self.shared.set_status(
+                    "Déplace la loupe par sa barre, agrandis-la par ses bords",
+                    false,
+                );
+            }
+            let status = {
+                let st = self.shared.state.lock().unwrap();
+                st.status.as_ref().and_then(|s| {
+                    let age = s.at.elapsed().as_secs_f32();
+                    if !s.error && age < STATUS_SECS {
+                        ctx.request_repaint_after(Duration::from_secs_f32(
+                            STATUS_SECS - age + 0.05,
+                        ));
+                    }
+                    (s.error || age < STATUS_SECS).then(|| (s.text.clone(), s.error))
+                })
+            };
+            let layout = lp.ui(&ctx, &painter, screen, &self.shared, status);
+            origin = lp.window_origin(&ctx).unwrap_or((0, 0));
+            clip = layout.inner;
+            if hidden {
+                return;
+            }
+        } else {
+            self.region_selection(&ctx, &painter, screen, ppp);
+        }
+        let painter = painter.with_clip_rect(clip);
 
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         // Un texte resté identique après traduction n'est pas redessiné par-dessus lui-même.
@@ -252,15 +288,21 @@ impl eframe::App for OverlayApp {
         order.sort_by_key(|s| s.block.id);
         for s in order {
             let mut b = s.block.clone();
-            b.x = s.x;
-            b.y = s.y;
+            // Coordonnées de l'écran capturé → fenêtre (la loupe n'est pas en haut à gauche).
+            b.x = s.x - origin.0 as f32;
+            b.y = s.y - origin.1 as f32;
             let r = draw_block(&painter, &b, ppp, self.font_scale, self.bg_alpha, s.alpha);
-            drawn.push(to_physical(r, ppp));
+            drawn.push(to_physical(r.intersect(clip), ppp).translate(origin.0, origin.1));
         }
         if animating {
             ctx.request_repaint();
         }
 
+        if self.loupe.is_some() {
+            // Le message s'affiche dans la barre de la loupe.
+            *self.shared.drawn.lock().unwrap() = drawn;
+            return;
+        }
         let st = self.shared.state.lock().unwrap();
 
         if let Some(s) = &st.status {
@@ -410,17 +452,58 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
         1.0
     };
 
+    // La loupe a besoin de connaître la position de sa fenêtre : X11/XWayland ou Windows.
+    #[cfg(target_os = "linux")]
+    let position_known = cfg.overlay.force_x11 && std::env::var_os("DISPLAY").is_some();
+    #[cfg(not(target_os = "linux"))]
+    let position_known = true;
+    let use_loupe = cfg.capture.live && cfg.overlay.loupe && position_known;
+    if cfg.capture.live && cfg.overlay.loupe && !position_known {
+        tracing::warn!("loupe indisponible sous Wayland natif : couche sur tout l'écran");
+    }
+    // Fenêtre en pixels physiques, relative à l'écran : la loupe, ou tout l'écran.
+    let win = if use_loupe {
+        let r = loupe::initial_rect(info.width, info.height);
+        // Zone traduite avant la première image : l'intérieur du cadre.
+        let (bar, line) = (
+            (loupe::BAR * scale).round() as i32,
+            (2.0 * scale).round() as i32,
+        );
+        *shared.region.lock().unwrap() = Some(Region {
+            x: r.x + line,
+            y: r.y + bar,
+            w: (r.w as i32 - 2 * line).max(8) as u32,
+            h: (r.h as i32 - bar - line).max(8) as u32,
+        });
+        r
+    } else {
+        Region {
+            x: 0,
+            y: 0,
+            w: info.width,
+            h: info.height,
+        }
+    };
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("OSTranslator")
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
-        .with_mouse_passthrough(true)
+        .with_mouse_passthrough(!use_loupe)
         .with_taskbar(false)
         .with_active(false)
-        .with_resizable(false)
-        .with_position([info.x as f32 / scale, info.y as f32 / scale])
-        .with_inner_size([info.width as f32 / scale, info.height as f32 / scale]);
+        .with_resizable(use_loupe)
+        .with_min_inner_size(if use_loupe {
+            loupe::MIN_SIZE
+        } else {
+            Vec2::ZERO
+        })
+        .with_position([
+            (info.x + win.x) as f32 / scale,
+            (info.y + win.y) as f32 / scale,
+        ])
+        .with_inner_size([win.w as f32 / scale, win.h as f32 / scale]);
 
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
@@ -446,10 +529,13 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
         Box::new(move |cc| {
             // Placement exact en pixels physiques (les tailles egui sont logiques).
             if let Some(window) = cc.winit_window() {
-                window.set_outer_position(winit::dpi::PhysicalPosition::new(info.x, info.y));
-                let _ = window
-                    .request_inner_size(winit::dpi::PhysicalSize::new(info.width, info.height));
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                    info.x + win.x,
+                    info.y + win.y,
+                ));
+                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(win.w, win.h));
             }
+            let loupe = use_loupe.then(|| Loupe::new((info.x, info.y), input_region(cc)));
 
             let excluded = platform::prepare_overlay(cc).unwrap_or_else(|e| {
                 tracing::warn!("préparation de la fenêtre : {e:#}");
@@ -541,6 +627,7 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 live: cfg.capture.live,
                 capturing_mouse: false,
                 drag_start: None,
+                loupe,
                 _hotkeys: hotkeys,
                 _tray: tray,
             }))
@@ -552,4 +639,21 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
     shared.quit.store(true, Ordering::SeqCst);
     drop(worker_handle);
     Ok(())
+}
+
+/// Région de saisie de la loupe : la fenêtre X11 sous Linux.
+#[cfg(target_os = "linux")]
+fn input_region(cc: &eframe::CreationContext<'_>) -> InputRegion {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = cc.window_handle().ok().and_then(|h| match h.as_raw() {
+        RawWindowHandle::Xlib(h) => Some(h.window as u32),
+        RawWindowHandle::Xcb(h) => Some(h.window.get()),
+        _ => None,
+    });
+    InputRegion::new(window)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn input_region(_cc: &eframe::CreationContext<'_>) -> InputRegion {
+    InputRegion::new()
 }

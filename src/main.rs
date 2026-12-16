@@ -7,6 +7,7 @@ mod disk_cache;
 mod langdetect;
 mod live;
 mod local_server;
+mod loupe;
 mod ocr;
 mod overlay;
 mod pipeline;

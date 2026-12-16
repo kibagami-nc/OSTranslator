@@ -248,6 +248,11 @@ pub struct OverlayConfig {
     pub force_x11: bool,
     /// Glissement et fondu des traductions (sinon affichage instantané).
     pub animate: bool,
+    /// Mode direct : loupe, un cadre transparent que l'on déplace et redimensionne, qui ne
+    /// traduit que ce qu'il y a dessous. Sinon, couche transparente sur tout l'écran.
+    /// Sans effet sous Wayland natif (`force_x11 = false`), où une fenêtre ne connaît pas
+    /// sa position.
+    pub loupe: bool,
 }
 
 impl Default for OverlayConfig {
@@ -261,6 +266,7 @@ impl Default for OverlayConfig {
             start_enabled: true,
             force_x11: true,
             animate: true,
+            loupe: true,
         }
     }
 }
@@ -475,6 +481,7 @@ mod tests {
         assert_eq!(parsed.ocr.psm, def.ocr.psm);
         assert_eq!(parsed.ocr.upscale, def.ocr.upscale);
         assert_eq!(parsed.overlay.force_x11, def.overlay.force_x11);
+        assert_eq!(parsed.overlay.loupe, def.overlay.loupe);
         assert_eq!(parsed.capture.interval_ms, def.capture.interval_ms);
         assert_eq!(parsed.capture.mode, def.capture.mode);
         assert_eq!(parsed.overlay.hotkey_toggle, def.overlay.hotkey_toggle);

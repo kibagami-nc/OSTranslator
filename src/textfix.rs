@@ -19,7 +19,8 @@ const SHORT_WORDS: &[&str] = &[
     "me", "my", "no", "of", "oh", "ok", "on", "or", "so", "to", "up", "us", "we",
     // français
     "à", "y", "ô", "de", "du", "en", "et", "il", "je", "la", "le", "ma", "ne", "ni", "ou", "où",
-    "sa", "se", "si", "ta", "te", "tu", "un", "va", "vu", "ça", "eu", "là", // allemand
+    "sa", "se", "si", "ta", "te", "tu", "un", "va", "vu", "ça", "eu", "là", "au", "ce", "on", "ai",
+    "as", "es", "es", "ah", "eh", "id", // allemand
     "ab", "da", "er", "es", "ja", "im", "ob", "um", "zu", "wo", // espagnol
     "o", "e", "u", "al", "el", "ha", "lo", "mi", "sí", "su", "ti", "tú", "ya", "yo",
 ];
@@ -190,11 +191,39 @@ fn end_punct_ok(tok: &str) -> bool {
     }
 }
 
+/// Début de ligne qui suit un vrai trait d'union (« Voulez-vous », « Est-ce »,
+/// « well-known » coupés en fin de ligne) : ce n'est pas une coupure de mot.
+const HYPHEN_SUFFIXES: &[&str] = &[
+    "vous", "nous", "je", "tu", "il", "ils", "elle", "elles", "on", "ce", "ci", "là", "le", "la",
+    "les", "moi", "toi", "lui", "leur", "leurs", "y", "en", "t", "même", "mêmes",
+];
+const HYPHEN_PREFIXES: &[&str] = &[
+    "well", "self", "non", "co", "ex", "anti", "multi", "pre", "post", "all", "half", "high",
+    "low", "long", "short", "first", "second", "third", "one", "two", "three", "four", "five",
+    "sous", "demi", "semi", "mini", "auto", "contre", "après", "avant", "arrière", "grand", "peut",
+    "est", "c'est", "qu'est",
+];
+
+fn keeps_hyphen(before: &str, line: &str) -> bool {
+    let prev = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let next: String = line
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    HYPHEN_SUFFIXES.contains(&next.as_str()) || HYPHEN_PREFIXES.contains(&prev.as_str())
+}
+
 /// Assemble les lignes d'un paragraphe en une seule phrase.
 ///
 /// - « transla- » + « tion » → « translation » ;
 /// - le trait d'union est conservé si la ligne suivante commence par une
-///   majuscule ou un chiffre (« Jean- » + « Pierre » → « Jean-Pierre ») ;
+///   majuscule ou un chiffre (« Jean- » + « Pierre » → « Jean-Pierre »), ou s'il
+///   relie un mot composé connu (« Voulez- » + « vous ») ;
 /// - pas d'espace entre deux caractères CJK ;
 /// - une seule espace sinon.
 pub fn join_lines(lines: &[String]) -> String {
@@ -210,13 +239,13 @@ pub fn join_lines(lines: &[String]) -> String {
         }
         let first = line.chars().next().unwrap_or(' ');
         if let Some((stem_len, soft)) = hyphen_stem(&out) {
-            if soft || first.is_lowercase() {
+            if soft || (first.is_lowercase() && !keeps_hyphen(&out[..stem_len], line)) {
                 // Coupure de mot : on recolle sans le trait d'union.
                 out.truncate(stem_len);
                 out.push_str(line);
                 continue;
             }
-            if first.is_uppercase() || first.is_numeric() {
+            if first.is_uppercase() || first.is_numeric() || first.is_lowercase() {
                 // Mot composé : trait d'union gardé, pas d'espace.
                 out.push_str(line);
                 continue;
@@ -431,6 +460,11 @@ fn fix_digit_run(run: &mut [char]) {
     let first_ok = run.first().is_some_and(|c| is_latin_letter(*c));
     let last_ok = run.last().is_some_and(|c| is_latin_letter(*c));
     if !first_ok || !last_ok || run.iter().any(|c| matches!(c, '2'..='4' | '6'..='9')) {
+        return;
+    }
+    // Majuscule après une minuscule (« Win10Pro ») : nom de produit, pas une faute.
+    let first_lower = run.iter().position(|c| c.is_lowercase());
+    if first_lower.is_some_and(|i| run[i..].iter().any(|c| c.is_uppercase())) {
         return;
     }
     // Les extrémités sont des lettres : chaque groupe de chiffres est encadré.
@@ -868,5 +902,24 @@ mod tests {
             "I'Tokyo",
             "majuscule : nom propre, on ne devine pas"
         );
+    }
+
+    #[test]
+    fn real_hyphens_at_line_end_are_kept() {
+        let j = |a: &str, b: &str| join_lines(&[a.to_string(), b.to_string()]);
+        assert_eq!(
+            j("Voulez-", "vous vraiment quitter ?"),
+            "Voulez-vous vraiment quitter ?"
+        );
+        assert_eq!(j("Est-", "ce que tu viens ?"), "Est-ce que tu viens ?");
+        assert_eq!(j("a well-", "known issue"), "a well-known issue");
+        assert_eq!(j("transla-", "tion"), "translation");
+    }
+
+    #[test]
+    fn short_french_words_and_product_names() {
+        assert!(!is_garbage_word("au", 50.0));
+        assert!(!is_garbage_word("ce", 50.0));
+        assert_eq!(clean("Win10Pro"), "Win10Pro");
     }
 }

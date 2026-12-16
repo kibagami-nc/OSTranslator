@@ -136,7 +136,8 @@ impl Tesseract {
         let listing = String::from_utf8_lossy(&out.stdout);
         let installed: Vec<&str> = listing.lines().skip(1).map(str::trim).collect();
         if let Some(auto) = &self.auto {
-            auto.lock().unwrap().installed = installed.iter().map(|s| s.to_string()).collect();
+            auto.lock().unwrap_or_else(|e| e.into_inner()).installed =
+                installed.iter().map(|s| s.to_string()).collect();
         }
         let wanted = if self.auto.is_some() {
             "eng"
@@ -186,20 +187,22 @@ impl Tesseract {
     }
 
     pub fn recognize(&self, img: &RgbaImage) -> Result<Vec<TextBlock>> {
-        let blocks = self.recognize_once(img)?;
-        // Langue détectée à l'instant : relecture avec le bon modèle (accents...).
-        if self.detect_language(&blocks) {
-            return self.recognize_once(img);
+        let (blocks, used) = self.recognize_once(img)?;
+        // Langue détectée à l'instant (ici ou par un autre thread pendant la lecture) :
+        // relecture avec le bon modèle (accents...).
+        if self.detect_language(&blocks, &used) {
+            return Ok(self.recognize_once(img)?.0);
         }
         Ok(blocks)
     }
 
-    fn recognize_once(&self, img: &RgbaImage) -> Result<Vec<TextBlock>> {
+    /// Une lecture ; renvoie aussi les langues Tesseract utilisées.
+    fn recognize_once(&self, img: &RgbaImage) -> Result<(Vec<TextBlock>, String)> {
         let (w, h) = img.dimensions();
         let scale = self.scale_for(w, h);
         let gray = imageops::grayscale(img);
         let languages = match &self.auto {
-            Some(a) => a.lock().unwrap().active.clone(),
+            Some(a) => a.lock().unwrap_or_else(|e| e.into_inner()).active.clone(),
             None => self.languages.clone(),
         };
         let mut scored = self.run(&prepare(&gray, scale), scale, &languages)?;
@@ -212,18 +215,18 @@ impl Tesseract {
         }
         let blocks: Vec<TextBlock> = scored.into_iter().map(|(b, _)| b).collect();
         self.learn(&blocks);
-        Ok(blocks)
+        Ok((blocks, languages))
     }
 
     /// Lance Tesseract sur une image préparée (agrandie de `scale`, marge `PAD`) et
     /// ramène les blocs en pixels de l'image d'origine.
     /// En mode automatique, passe au modèle Tesseract de la langue détectée.
-    /// Vrai si le modèle vient de changer.
-    fn detect_language(&self, blocks: &[TextBlock]) -> bool {
+    /// Vrai s'il faut relire : le modèle actif n'est plus celui de la lecture `used`.
+    fn detect_language(&self, blocks: &[TextBlock], used: &str) -> bool {
         let Some(auto) = &self.auto else { return false };
-        let mut a = auto.lock().unwrap();
+        let mut a = auto.lock().unwrap_or_else(|e| e.into_inner());
         let Some(iso) = a.detector.observe(blocks.iter().map(|b| b.text.as_str())) else {
-            return false;
+            return a.active != used;
         };
         let model = tesseract_lang(iso);
         let wanted = match model {
@@ -234,8 +237,12 @@ impl Tesseract {
             }
             other => format!("{other}+eng"),
         };
-        if wanted == a.active {
-            return false;
+        // Un modèle d'écriture non latine (« jpn+eng ») lit aussi l'anglais, alors que le
+        // modèle anglais ne verrait plus jamais les kana ou les idéogrammes : on ne
+        // l'abandonne pas sur la foi de quelques mots anglais à l'écran.
+        let script_model = a.active.ends_with("+eng");
+        if wanted == a.active || (script_model && !wanted.contains('+')) {
+            return a.active != used;
         }
         if a.installed.is_empty() || a.installed.iter().any(|l| l == model) {
             tracing::info!("langue détectée : {iso}, OCR avec le modèle {wanted}");
@@ -248,7 +255,7 @@ impl Tesseract {
             );
             a.warned.push(model.to_string());
         }
-        false
+        a.active != used
     }
 
     fn run(
@@ -286,10 +293,14 @@ impl Tesseract {
         let k = 1.0 / scale;
         let pad = (PAD as f32 * scale).round();
         for (b, _) in &mut blocks {
-            b.x = ((b.x - pad) * k).max(0.0);
-            b.y = ((b.y - pad) * k).max(0.0);
-            b.w *= k;
-            b.h *= k;
+            // Bords ramenés en pixels d'origine puis bornés à l'image : un cadre qui
+            // déborde dans la marge rétrécit au lieu de glisser.
+            let (x0, y0) = (((b.x - pad) * k).max(0.0), ((b.y - pad) * k).max(0.0));
+            let (x1, y1) = ((b.x + b.w - pad) * k, (b.y + b.h - pad) * k);
+            b.x = x0;
+            b.y = y0;
+            b.w = (x1 - x0).max(1.0);
+            b.h = (y1 - y0).max(1.0);
             b.line_height *= k;
         }
         Ok(blocks)
@@ -358,6 +369,11 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
             })
         })
         .collect()
+}
+
+/// Écritures sans espace entre les mots (chinois, japonais). Le coréen en met.
+fn is_unspaced(c: char) -> bool {
+    is_cjk(c) && !matches!(c as u32, 0xAC00..=0xD7AF)
 }
 
 fn is_cjk(c: char) -> bool {
@@ -455,7 +471,8 @@ fn make_block(group: &[Word]) -> Option<(TextBlock, f32)> {
         let text = line_texts.last_mut()?;
         // Pas d'espace entre deux caractères CJK adjacents.
         let first = w.text.chars().next();
-        let glue = matches!((prev_char, first), (Some(a), Some(b)) if is_cjk(a) && is_cjk(b));
+        let glue =
+            matches!((prev_char, first), (Some(a), Some(b)) if is_unspaced(a) && is_unspaced(b));
         if !text.is_empty() && !glue {
             text.push(' ');
         }

@@ -6,6 +6,7 @@
 //! sont reconnues par leurs caractères.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// Mots outils les plus fréquents, en minuscules, aussi sans accents (le modèle
 /// anglais de Tesseract les perd).
@@ -21,9 +22,9 @@ const STOPWORDS: &[(&str, &[&str])] = &[
     (
         "fr",
         &[
-            "le", "la", "les", "des", "du", "et", "est", "un", "une", "vous", "pas", "pour", "que",
-            "qui", "dans", "sur", "avec", "ce", "cette", "sont", "votre", "nous", "je", "au",
-            "aux", "ne", "il", "elle", "ou", "mais", "été", "ete", "être", "etre",
+            "de", "en", "le", "la", "les", "des", "du", "et", "est", "un", "une", "vous", "pas",
+            "pour", "que", "qui", "dans", "sur", "avec", "ce", "cette", "sont", "votre", "nous",
+            "je", "au", "aux", "ne", "il", "elle", "ou", "mais", "été", "ete", "être", "etre",
         ],
     ),
     (
@@ -37,9 +38,9 @@ const STOPWORDS: &[(&str, &[&str])] = &[
     (
         "es",
         &[
-            "el", "los", "las", "que", "y", "es", "una", "por", "con", "para", "del", "su", "lo",
-            "como", "pero", "más", "mas", "está", "esta", "tu", "se", "al", "sus", "muy",
-            "también", "tambien", "hay",
+            "de", "en", "el", "los", "las", "que", "y", "es", "una", "por", "con", "para", "del",
+            "su", "lo", "como", "pero", "más", "mas", "está", "esta", "tu", "se", "al", "sus",
+            "muy", "también", "tambien", "hay",
         ],
     ),
     (
@@ -53,9 +54,9 @@ const STOPWORDS: &[(&str, &[&str])] = &[
     (
         "pt",
         &[
-            "o", "os", "que", "e", "do", "da", "dos", "das", "não", "nao", "uma", "um", "para",
-            "com", "por", "você", "voce", "seu", "sua", "mais", "está", "foi", "ao", "no", "na",
-            "são", "sao",
+            "de", "em", "o", "os", "que", "e", "do", "da", "dos", "das", "não", "nao", "uma", "um",
+            "para", "com", "por", "você", "voce", "seu", "sua", "mais", "está", "foi", "ao", "no",
+            "na", "são", "sao",
         ],
     ),
     (
@@ -127,10 +128,14 @@ pub fn score(text: &str) -> HashMap<&'static str, f32> {
             continue;
         }
         let w = word.to_lowercase();
-        for (lang, words) in STOPWORDS {
-            if words.contains(&w.as_str()) {
-                *out.entry(lang).or_default() += 1.0;
-            }
+        // Un mot partagé par plusieurs langues (« de », « en ») compte pour une part.
+        let langs: Vec<&'static str> = STOPWORDS
+            .iter()
+            .filter(|(_, words)| words.contains(&w.as_str()))
+            .map(|(lang, _)| *lang)
+            .collect();
+        for lang in &langs {
+            *out.entry(lang).or_default() += 1.0 / langs.len() as f32;
         }
     }
     out
@@ -159,20 +164,31 @@ pub fn is_language(text: &str, iso: &str) -> bool {
 pub struct Detector {
     scores: HashMap<&'static str, f32>,
     current: Option<&'static str>,
+    last_decay: Option<Instant>,
 }
 
 /// Points minimum avant d'annoncer une langue.
-const MIN_EVIDENCE: f32 = 4.0;
+const MIN_EVIDENCE: f32 = 3.0;
 /// La langue en tête doit dépasser la deuxième d'autant pour qu'on change.
 const SWITCH_RATIO: f32 = 1.5;
-/// Oubli progressif : une nouvelle langue à l'écran finit par l'emporter.
+/// Oubli progressif, par tranche de temps (et non par appel : une capture lue en
+/// plusieurs bandes compte comme une seule) : une nouvelle langue finit par l'emporter.
 const DECAY: f32 = 0.9;
+const DECAY_PERIOD: Duration = Duration::from_millis(500);
 
 impl Detector {
     /// Ajoute les textes d'une capture. Renvoie la langue courante.
     pub fn observe<'a>(
         &mut self,
         texts: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'static str> {
+        self.observe_at(texts, Instant::now())
+    }
+
+    fn observe_at<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+        now: Instant,
     ) -> Option<&'static str> {
         let mut fresh: HashMap<&'static str, f32> = HashMap::new();
         for t in texts {
@@ -183,8 +199,15 @@ impl Detector {
         if fresh.is_empty() {
             return self.current;
         }
-        for v in self.scores.values_mut() {
-            *v *= DECAY;
+        let periods = self.last_decay.map_or(0.0, |t| {
+            now.saturating_duration_since(t).as_secs_f32() / DECAY_PERIOD.as_secs_f32()
+        });
+        if periods >= 1.0 || self.last_decay.is_none() {
+            let factor = DECAY.powf(periods.min(100.0));
+            for v in self.scores.values_mut() {
+                *v *= factor;
+            }
+            self.last_decay = Some(now);
         }
         for (l, s) in fresh {
             *self.scores.entry(l).or_default() += s;
@@ -276,6 +299,52 @@ mod tests {
     }
 
     #[test]
+    fn de_and_en_do_not_make_french_or_spanish_dutch() {
+        // Seulement « de » : partagé par plusieurs langues, on ne tranche pas (et
+        // surtout pas pour le néerlandais).
+        assert_ne!(
+            detect(&[
+                "Paramètres de son",
+                "Options de jeu",
+                "Mode de difficulté",
+                "Langue de l'interface"
+            ]),
+            Some("nl")
+        );
+        assert_eq!(
+            detect(&[
+                "Niveau de difficulté de la partie en cours",
+                "Le jeu reprend dans un instant"
+            ]),
+            Some("fr")
+        );
+        assert_eq!(
+            detect(&[
+                "Guardar partida en el menú de opciones",
+                "Volver al juego con los amigos"
+            ]),
+            Some("es")
+        );
+        assert_eq!(
+            detect(&["Het spel is opgeslagen en de instellingen zijn niet gewijzigd."]),
+            Some("nl")
+        );
+    }
+
+    #[test]
+    fn many_bands_of_one_capture_decay_once() {
+        let mut d = Detector::default();
+        let t0 = Instant::now();
+        d.observe_at(["Le jeu est en pause, voulez-vous quitter la partie ?"], t0);
+        // Huit bandes lues au même instant, sans mot outil : rien n'est oublié.
+        for _ in 0..8 {
+            d.observe_at(["Options"], t0);
+        }
+        d.observe_at(["The game is paused."], t0);
+        assert_eq!(d.current, Some("fr"));
+    }
+
+    #[test]
     fn needs_enough_evidence() {
         assert_eq!(detect(&["Settings"]), None);
         assert_eq!(detect(&["OK"]), None);
@@ -310,10 +379,11 @@ mod tests {
             "Voulez-vous charger la dernière sauvegarde ?",
             "Les options sont dans le menu du jeu.",
         ];
-        assert_eq!(d.observe(en), Some("en"));
+        let t0 = Instant::now();
+        assert_eq!(d.observe_at(en, t0), Some("en"));
         // Une capture française isolée ne suffit pas toujours, mais quelques-unes oui.
-        for _ in 0..4 {
-            d.observe(fr);
+        for i in 1..=4 {
+            d.observe_at(fr, t0 + DECAY_PERIOD * i);
         }
         assert_eq!(d.current(), Some("fr"));
     }

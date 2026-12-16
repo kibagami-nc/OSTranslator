@@ -21,6 +21,7 @@ pub const DEFAULT_CAPACITY: usize = 20_000;
 pub struct DiskCache {
     path: PathBuf,
     /// `None` après une erreur d'écriture : le cache continue en mémoire seulement.
+    /// (Le fichier est rouvert à chaque écriture, voir [`DiskCache::append`].)
     file: Option<File>,
 }
 
@@ -97,19 +98,25 @@ impl DiskCache {
         (Self { path, file }, entries)
     }
 
-    /// Ajoute un lot de traductions en fin de fichier, puis vide le tampon.
+    /// Ajoute un lot de traductions en fin de fichier, en une seule écriture.
+    ///
+    /// Le fichier est rouvert à chaque lot : si une autre instance de l'application l'a
+    /// compacté (remplacé) entre-temps, on écrit dans le nouveau et pas dans l'ancien,
+    /// supprimé. Une seule écriture `O_APPEND` évite que deux instances mêlent leurs lignes.
     pub fn append(&mut self, entries: &[(String, String)]) {
-        let Some(file) = &self.file else { return };
-        if entries.is_empty() {
+        if self.file.is_none() || entries.is_empty() {
             return;
         }
-        let result = (|| -> std::io::Result<()> {
-            let mut w = BufWriter::new(file);
-            for (src, dst) in entries {
-                writeln!(w, "{}", encode(src, dst))?;
-            }
-            w.flush()
-        })();
+        let mut buf = String::new();
+        for (src, dst) in entries {
+            buf.push_str(&encode(src, dst));
+            buf.push('\n');
+        }
+        let result = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut f| f.write_all(buf.as_bytes()));
         if let Err(e) = result {
             tracing::warn!(
                 "écriture dans {} impossible : {e} (cache en mémoire seulement)",
@@ -207,7 +214,9 @@ fn keep_recent(all: Vec<(String, String)>, capacity: usize) -> Vec<(String, Stri
 
 /// Réécrit le fichier via un fichier temporaire, pour ne jamais le laisser à moitié écrit.
 fn rewrite(path: &Path, entries: &[(String, String)]) -> std::io::Result<()> {
-    let tmp = path.with_extension("jsonl.tmp");
+    // Nom propre au processus : deux instances qui compactent en même temps ne
+    // s'écrasent pas leur fichier temporaire.
+    let tmp = path.with_extension(format!("jsonl.{}.tmp", std::process::id()));
     {
         let mut w = BufWriter::new(File::create(&tmp)?);
         for (src, dst) in entries {
@@ -368,6 +377,30 @@ mod tests {
         // 9 lignes > 2 x 3 : le fichier a été compacté.
         let text = fs::read_to_string(tmp.0.join("k.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 3);
-        assert!(!tmp.0.join("k.jsonl.tmp").exists());
+        let leftovers = fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "fichier temporaire laissé");
+    }
+
+    #[test]
+    fn writes_survive_compaction_by_another_instance() {
+        let tmp = TempDir::new("two");
+        let (mut a, _) = DiskCache::open(&tmp.0, "k", 3);
+        for i in 0..8 {
+            a.append(&[pair(&format!("t{i}"), &format!("T{i}"))]);
+        }
+        // Seconde instance : compacte (remplace) le fichier.
+        let (_b, _) = DiskCache::open(&tmp.0, "k", 3);
+        a.append(&[pair("new", "NEW")]);
+        let (_, loaded) = DiskCache::open(&tmp.0, "k", 3);
+        assert!(loaded.contains(&pair("new", "NEW")), "{loaded:?}");
     }
 }

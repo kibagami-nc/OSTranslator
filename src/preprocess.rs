@@ -66,9 +66,9 @@ pub fn border_background(img: &GrayImage) -> u8 {
     (sum / n.max(1)) as u8
 }
 
-/// Texte clair cerclé de sombre (sous-titres, textes de jeu) : assez de pixels très
-/// clairs touchant des pixels très sombres.
-pub fn outlined_text_likely(img: &GrayImage) -> bool {
+/// Texte clair difficile à lire tel quel : cerclé de sombre (sous-titres, textes de
+/// jeu) ou posé sur un décor chargé.
+pub fn bright_text_likely(img: &GrayImage) -> bool {
     let (w, h) = img.dimensions();
     // Sur fond sombre, le texte clair se lit déjà bien : contour ou pas, inutile de relire.
     if w < 8 || h < 8 || border_background(img) < 60 {
@@ -93,7 +93,27 @@ pub fn outlined_text_likely(img: &GrayImage) -> bool {
     let total = ((w - 4) * (h - 4)) as f32;
     // Peu de pixels clairs (pas un fond clair), dont une bonne part bordée de noir.
     let bright_share = bright as f32 / total;
-    bright_share > 0.005 && bright_share < 0.35 && edged as f32 > bright as f32 * 0.25
+    let plausible = bright_share > 0.005 && bright_share < 0.35;
+    // Texte clair cerclé de noir, ou texte clair sur un décor chargé (photo, scène de
+    // jeu) : dans les deux cas, isoler les pixels clairs aide Tesseract.
+    plausible && (edged as f32 > bright as f32 * 0.25 || border_spread(img) > 18.0)
+}
+
+/// Écart type des niveaux de gris du bord : faible sur un fond uni, fort sur un décor.
+fn border_spread(img: &GrayImage) -> f32 {
+    let (w, h) = img.dimensions();
+    let mut vals: Vec<f32> = Vec::with_capacity(2 * (w + h) as usize);
+    for x in 0..w {
+        vals.push(img.get_pixel(x, 0).0[0] as f32);
+        vals.push(img.get_pixel(x, h - 1).0[0] as f32);
+    }
+    for y in 0..h {
+        vals.push(img.get_pixel(0, y).0[0] as f32);
+        vals.push(img.get_pixel(w - 1, y).0[0] as f32);
+    }
+    let n = vals.len().max(1) as f32;
+    let mean = vals.iter().sum::<f32>() / n;
+    (vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt()
 }
 
 /// Garde seulement les pixels les plus clairs, en noir sur blanc : le contour
@@ -177,20 +197,20 @@ mod tests {
 
     #[test]
     fn detects_outlined_text_only() {
-        assert!(outlined_text_likely(&outlined(100, 40)));
+        assert!(bright_text_likely(&outlined(100, 40)));
         // Texte noir sur blanc, ou blanc sur noir sans contour : pas de seconde lecture.
         let mut plain = GrayImage::from_pixel(100, 40, Luma([255]));
         for x in 10..90 {
             plain.put_pixel(x, 20, Luma([0]));
         }
-        assert!(!outlined_text_likely(&plain));
+        assert!(!bright_text_likely(&plain));
         let mut dark = GrayImage::from_pixel(100, 40, Luma([20]));
         for x in 10..90 {
             for y in 15..25 {
                 dark.put_pixel(x, y, Luma([230]));
             }
         }
-        assert!(!outlined_text_likely(&dark));
+        assert!(!bright_text_likely(&dark));
     }
 
     #[test]

@@ -20,6 +20,8 @@ use crate::translate::tesseract_lang;
 
 /// Hauteur de ligne supposée tant qu'aucun texte n'a été lu.
 const INITIAL_LINE_HEIGHT: f32 = 18.0;
+/// Part de `min_confidence` en dessous de laquelle un mot n'est jamais repêché.
+const RESCUE_FACTOR: f32 = 0.35;
 /// Blocs dont plus de cette part des caractères sont des symboles parasites : ignorés.
 const MAX_GARBAGE_RATIO: f32 = 0.3;
 
@@ -206,10 +208,11 @@ impl Tesseract {
             None => self.languages.clone(),
         };
         let mut scored = self.run(&prepare(&gray, scale), scale, &languages)?;
-        // Sous-titres cerclés de noir : Tesseract voit le contour plutôt que les lettres.
+        // Sous-titres cerclés de noir, texte clair sur une photo : Tesseract voit le
+        // contour ou le décor plutôt que les lettres.
         // Seconde lecture sur le seul texte clair ; elle remplace la première là où
         // elle est plus sûre d'elle.
-        if preprocess::outlined_text_likely(&gray) {
+        if preprocess::bright_text_likely(&gray) {
             let extra = self.run(&preprocess::bright_text(&gray, scale), scale, &languages)?;
             scored = merge_passes(scored, extra);
         }
@@ -344,7 +347,10 @@ fn encode_gray_png(gray: &GrayImage) -> Result<Vec<u8>> {
 
 /// Parse la sortie `tsv` de Tesseract et garde les mots (niveau 5) assez fiables.
 pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
-    tsv.lines()
+    // Seuil de repêchage : un mot peu sûr mais entouré de mots sûrs est gardé.
+    let floor = min_conf * RESCUE_FACTOR;
+    let words: Vec<Word> = tsv
+        .lines()
         .skip(1)
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
@@ -353,7 +359,7 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
             }
             let text = f[11].trim();
             let conf: f32 = f[10].parse().ok()?;
-            if text.is_empty() || conf < min_conf || textfix::is_garbage_word(text, conf) {
+            if text.is_empty() || conf < floor || textfix::is_garbage_word(text, conf) {
                 return None;
             }
             Some(Word {
@@ -367,6 +373,30 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
                 h: f[9].parse().ok()?,
                 conf,
             })
+        })
+        .collect();
+    rescue(words, min_conf)
+}
+
+/// Les mots sous `min_conf` ne sont gardés que s'ils ressemblent à un mot (lettres) et
+/// que leur ligne contient un mot sûr : une phrase à trous se traduit plus mal qu'un
+/// mot mal orthographié, mais un bloc entier peu sûr est du bruit (icône, image).
+fn rescue(words: Vec<Word>, min_conf: f32) -> Vec<Word> {
+    let key = |w: &Word| (w.block, w.par, w.line);
+    let confident: std::collections::HashSet<(i32, i32, i32)> = words
+        .iter()
+        .filter(|w| w.conf >= min_conf)
+        .map(key)
+        .collect();
+    words
+        .into_iter()
+        .filter(|w| {
+            if w.conf >= min_conf {
+                return true;
+            }
+            let letters = w.text.chars().filter(|c| c.is_alphabetic()).count();
+            let total = w.text.chars().count();
+            confident.contains(&key(w)) && letters >= 2 && letters * 5 >= total * 4
         })
         .collect()
 }
@@ -595,6 +625,17 @@ mod tests {
         let words = parse_tsv(TSV, 45.0);
         let texts: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["Hello", "world", "second", "42", "Bonjour"]);
+    }
+
+    #[test]
+    fn low_confidence_words_are_rescued_only_next_to_confident_ones() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t10\t10\t80\t20\t96\tLe\n\
+5\t1\t1\t1\t1\t2\t100\t10\t80\t20\t30\tchâteau\n\
+5\t1\t1\t1\t1\t3\t190\t10\t30\t20\t30\t#4%\n\
+5\t1\t2\t1\t1\t1\t10\t300\t80\t20\t30\tseul\n";
+        let texts: Vec<_> = parse_tsv(tsv, 45.0).into_iter().map(|w| w.text).collect();
+        assert_eq!(texts, ["Le", "château"]);
     }
 
     #[test]

@@ -136,6 +136,24 @@ pub fn score(text: &str) -> HashMap<&'static str, f32> {
     out
 }
 
+/// Vrai si `text` est sans doute possible dans la langue `iso` (ex. déjà dans la
+/// langue cible : inutile de le traduire). Prudent : faux dans le doute.
+pub fn is_language(text: &str, iso: &str) -> bool {
+    let iso = iso
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(iso)
+        .to_ascii_lowercase();
+    let scores = score(text);
+    let mine = scores.get(iso.as_str()).copied().unwrap_or(0.0);
+    let others = scores
+        .iter()
+        .filter(|(l, _)| **l != iso)
+        .map(|(_, s)| *s)
+        .fold(0.0, f32::max);
+    (mine >= 2.0 && others == 0.0) || (mine >= 3.0 && mine >= others * 2.0)
+}
+
 /// Suit la langue des textes lus au fil des captures.
 #[derive(Debug, Default)]
 pub struct Detector {
@@ -231,6 +249,30 @@ mod tests {
             ]),
             Some("es")
         );
+    }
+
+    #[test]
+    fn recognizes_text_already_in_target_language() {
+        assert!(is_language(
+            "Voulez-vous vraiment quitter la partie ?",
+            "fr"
+        ));
+        assert!(is_language(
+            "Les paramètres ont été enregistrés avec succès.",
+            "fr-FR"
+        ));
+        assert!(!is_language(
+            "Your inventory is full, drop an item first.",
+            "fr"
+        ));
+        assert!(is_language(
+            "Your inventory is full, drop an item first and try again.",
+            "en"
+        ));
+        // Trop court pour trancher : on traduit.
+        assert!(!is_language("Paramètres", "fr"));
+        assert!(!is_language("New Game", "en"));
+        assert!(is_language("设置已保存，请重新启动游戏", "zh"));
     }
 
     #[test]

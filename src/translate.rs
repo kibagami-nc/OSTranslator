@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::config::{Engine, TranslateConfig};
 use crate::disk_cache::{self, DiskCache};
+use crate::langdetect;
 use crate::local_server::{self, NotReady, ServerState};
 use std::sync::Arc;
 
@@ -390,6 +391,8 @@ pub struct CachedTranslator {
     order: VecDeque<String>,
     capacity: usize,
     disk: Option<DiskCache>,
+    /// Langue cible : un texte déjà dans cette langue n'est pas envoyé au moteur.
+    target: Option<String>,
 }
 
 impl CachedTranslator {
@@ -400,6 +403,7 @@ impl CachedTranslator {
             order: VecDeque::new(),
             capacity: capacity.max(1),
             disk: None,
+            target: None,
         }
     }
 
@@ -408,6 +412,7 @@ impl CachedTranslator {
     pub fn for_config(inner: Box<dyn Translator>, cfg: &TranslateConfig) -> Self {
         let capacity = disk_cache::DEFAULT_CAPACITY;
         let mut t = Self::new(inner, capacity);
+        t.target = Some(cfg.target_lang.clone());
         if let Some((disk, entries)) = DiskCache::for_config(cfg, capacity) {
             for (src, dst) in entries {
                 t.insert(src, dst);
@@ -442,9 +447,19 @@ impl CachedTranslator {
     pub fn translate(&mut self, texts: &[String]) -> Result<Vec<String>> {
         let mut missing: Vec<String> = Vec::new();
         for t in texts {
-            if !self.cache.contains_key(t) && !missing.contains(t) {
-                missing.push(t.clone());
+            if self.cache.contains_key(t) || missing.contains(t) {
+                continue;
             }
+            // Déjà dans la langue cible : gardé tel quel, sans appel au moteur (ni disque).
+            if self
+                .target
+                .as_deref()
+                .is_some_and(|lang| langdetect::is_language(t, lang))
+            {
+                self.insert(t.clone(), t.clone());
+                continue;
+            }
+            missing.push(t.clone());
         }
         // Résultat calculé avant l'insertion : un lot plus grand que la capacité
         // évincerait ses propres premières traductions.
@@ -562,6 +577,30 @@ mod tests {
         );
         assert_eq!(t.cache.len(), 2);
         assert_eq!(t.order.len(), 2);
+    }
+
+    #[test]
+    fn text_already_in_target_language_is_not_sent() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut t = CachedTranslator::new(Box::new(Counting(calls.clone())), 100);
+        t.target = Some("fr".into());
+        let texts = vec![
+            "Voulez-vous vraiment quitter la partie ?".to_string(),
+            "Press any key".to_string(),
+        ];
+        let out = t.translate(&texts).unwrap();
+        assert_eq!(
+            out,
+            ["Voulez-vous vraiment quitter la partie ?", "PRESS ANY KEY"]
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [vec!["Press any key".to_string()]]
+        );
+        assert!(
+            t.cached("Voulez-vous vraiment quitter la partie ?")
+                .is_some()
+        );
     }
 
     #[test]

@@ -320,7 +320,27 @@ fn fix_token(tok: &str) -> String {
         chars.pop();
     }
     fix_digits(&mut chars);
+    fix_elision(&mut chars);
     chars.into_iter().collect()
+}
+
+/// « I'obscurité » : un « l' » élidé lu comme un « I ». Les contractions anglaises
+/// (I'm, I'll, I've, I'd) ne sont pas touchées.
+fn fix_elision(chars: &mut [char]) {
+    if chars.len() < 4 || chars[0] != 'I' || !matches!(chars[1], '\'' | '\u{2019}') {
+        return;
+    }
+    let rest: String = chars[2..].iter().collect::<String>().to_lowercase();
+    let english = ["m", "ll", "ve", "d", "s"]
+        .iter()
+        .any(|c| rest.trim_end_matches(|c: char| !c.is_alphabetic()) == *c);
+    let vowel_start = rest
+        .chars()
+        .next()
+        .is_some_and(|c| "aeiouyhàâäéèêëîïôöùûü".contains(c));
+    if !english && vowel_start {
+        chars[0] = 'l';
+    }
 }
 
 /// Remplace la casse de `c` selon les lettres voisines : majuscule si les
@@ -833,5 +853,20 @@ mod tests {
         assert_eq!(clean("| walked home"), "I walked home");
         // Au milieu d'une phrase, on ne devine pas.
         assert_eq!(clean("File | saved"), "File saved");
+    }
+
+    #[test]
+    fn elided_l_read_as_capital_i() {
+        assert_eq!(clean("dans I'obscurité."), "dans l'obscurité.");
+        assert_eq!(clean("I’homme"), "l’homme");
+        assert_eq!(
+            clean("I'm here, I'll go, I've seen, I'd say"),
+            "I'm here, I'll go, I've seen, I'd say"
+        );
+        assert_eq!(
+            clean("I'Tokyo"),
+            "I'Tokyo",
+            "majuscule : nom propre, on ne devine pas"
+        );
     }
 }

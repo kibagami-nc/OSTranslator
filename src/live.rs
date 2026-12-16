@@ -39,6 +39,8 @@ const FULL_PASS_FRACTION: f64 = 0.5;
 const SETTLING: Duration = Duration::from_millis(500);
 /// Pause après une erreur d'OCR ou de traduction avant de réessayer.
 const ERROR_BACKOFF: Duration = Duration::from_secs(3);
+/// La zone traduite (loupe) doit rester immobile ce temps avant d'être adoptée.
+const REGION_SETTLE: Duration = Duration::from_millis(250);
 /// Mode hide : l'intervalle des relectures périodiques monte au plus à
 /// `hide_refresh_ms` × ce facteur quand rien ne change.
 const REFRESH_BACKOFF_MAX: u32 = 8;
@@ -388,6 +390,11 @@ struct Engine {
     origin: (i32, i32),
     crop_rect: Option<Rect>,
     region_warned: bool,
+    /// Zone demandée qui diffère de la zone actuelle, et depuis quand elle n'a pas bougé.
+    region_seen: Option<Rect>,
+    region_since: Instant,
+    /// La loupe bouge : pas de relecture avant qu'elle s'arrête.
+    region_moving: bool,
     /// Rejeu : fichier en cours, pour l'affichage.
     label: Option<String>,
 }
@@ -432,6 +439,9 @@ impl LiveEngine {
             origin: (0, 0),
             crop_rect: None,
             region_warned: false,
+            region_seen: None,
+            region_since: now,
+            region_moving: false,
             label: None,
         };
         let mut source: Option<Source> = self
@@ -610,21 +620,60 @@ impl Engine {
     /// Garde la zone traduite (`capture.region`, ou choisie à la souris) de l'image.
     /// Tout le moteur travaille ensuite dans les coordonnées de cette zone ;
     /// `origin` les ramène à l'écran.
-    fn crop(&mut self, img: RgbaImage) -> RgbaImage {
+    /// `None` : la zone est hors de l'écran capturé (loupe posée sur un autre écran),
+    /// rien à lire.
+    fn crop(&mut self, img: RgbaImage) -> Option<RgbaImage> {
         let (w, h) = img.dimensions();
         let full = Rect::new(0, 0, w as i32, h as i32);
         let region = *self.shared.region.lock().unwrap();
-        let mut c = match region {
+        let c = match region {
             Some(r) => Rect::new(r.x, r.y, r.w as i32, r.h as i32).clamp_to(w, h),
             None => full,
         };
         if c.w < 8 || c.h < 8 {
             if !self.region_warned {
-                tracing::warn!("zone à traduire en dehors de l'écran ({w}x{h}), ignorée");
+                tracing::warn!("zone à traduire en dehors de l'écran ({w}x{h}) : rien à lire");
+                self.shared.set_status(
+                    "La loupe est hors de l'écran traduit : ramène-la sur l'écran principal",
+                    true,
+                );
+                (self.wake)();
                 self.region_warned = true;
+                if !self.tracked.is_empty() {
+                    self.tracked.clear();
+                    self.publish();
+                }
             }
-            c = full;
+            self.latest = None;
+            self.prev = None;
+            self.reference = None;
+            self.reference_img = None;
+            self.pending_since = None;
+            self.discard_job = self.busy;
+            self.crop_rect = None;
+            return None;
         }
+        if self.region_warned {
+            self.region_warned = false;
+            self.shared.clear_error();
+            (self.wake)();
+        }
+        // Loupe en mouvement : on garde l'ancienne zone (et ses traductions, qui restent à
+        // leur place à l'écran) jusqu'à ce que la nouvelle ne bouge plus.
+        if let Some(old) = self.crop_rect
+            && old != c
+        {
+            let now = Instant::now();
+            if self.region_seen != Some(c) {
+                self.region_seen = Some(c);
+                self.region_since = now;
+            }
+            if now.duration_since(self.region_since) < REGION_SETTLE {
+                self.region_moving = true;
+                return Some(Self::cut(img, old, full));
+            }
+        }
+        self.region_moving = false;
         if self.crop_rect != Some(c) {
             // Nouvelle zone (loupe déplacée ou agrandie) : les traductions restées dedans
             // sont toujours justes, l'écran dessous n'a pas bougé. On les garde, recalées
@@ -656,6 +705,10 @@ impl Engine {
             self.crop_rect = Some(c);
             self.origin = (c.x, c.y);
         }
+        Some(Self::cut(img, c, full))
+    }
+
+    fn cut(img: RgbaImage, c: Rect, full: Rect) -> RgbaImage {
         if c == full {
             return img;
         }
@@ -664,7 +717,7 @@ impl Engine {
 
     fn on_frame(&mut self, img: RgbaImage) {
         let now = Instant::now();
-        let img = self.crop(img);
+        let Some(img) = self.crop(img) else { return };
         if self.unchanged(&img) {
             return;
         }
@@ -939,7 +992,7 @@ impl Engine {
 
     fn should_read(&mut self) -> bool {
         let now = Instant::now();
-        if self.busy || self.latest.is_none() {
+        if self.busy || self.latest.is_none() || self.region_moving {
             return false;
         }
         if self.retry_at.is_some_and(|t| now < t) {
@@ -993,7 +1046,7 @@ impl Engine {
         self.last_clean = Instant::now();
         match captured {
             Ok(img) => {
-                let img = self.crop(img);
+                let img = self.crop(img)?;
                 let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
                 Some((Arc::new(img), gray))
             }

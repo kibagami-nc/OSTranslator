@@ -182,7 +182,17 @@ pub fn open(fps: u32) -> Result<PortalStream> {
             .await
             .context("portail de partage d'écran injoignable")?;
         let (session, streams) = match start_session(&proxy, token.as_deref()).await {
-            Ok(r) => r,
+            Ok(r) => {
+                tracing::info!(
+                    "{}",
+                    if token.is_some() {
+                        "partage d'écran : autorisation mémorisée présentée au portail"
+                    } else {
+                        "partage d'écran : première demande (le système demande quel écran)"
+                    }
+                );
+                r
+            }
             Err(StartError::Cancelled) => bail!("partage d'écran annulé"),
             Err(StartError::Other(e)) if token.is_some() => {
                 // Jeton refusé ou expiré : on oublie l'autorisation et on redemande.

@@ -21,14 +21,14 @@ La désinstallation (Paramètres > Applications) garde la configuration et Libre
 
 ### Linux
 
-**Debian, Ubuntu, Mint, Pop!_OS** : paquet `.deb`, qui installe aussi Tesseract depuis les dépôts.
+**Debian 13, Ubuntu 24.04 et dérivées (Mint 22, Pop!_OS 24.04...)** : paquet `.deb`, qui installe aussi Tesseract depuis les dépôts.
 
 ```sh
 sudo apt install ./ostranslator_<version>_amd64.deb
 sudo apt install tesseract-ocr-fra   # autres langues source au besoin : -jpn, -chi-sim, -kor...
 ```
 
-**Autres distributions** : AppImage, avec Tesseract et les mêmes langues que sous Windows intégrés.
+**Autres distributions** : AppImage, avec Tesseract et les mêmes langues que sous Windows intégrés. Demande une distribution récente (glibc 2.39 ou plus : Ubuntu 24.04, Debian 13, Fedora 40, Arch...).
 
 ```sh
 chmod +x OSTranslator-<version>-x86_64.AppImage

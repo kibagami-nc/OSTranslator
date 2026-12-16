@@ -174,7 +174,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $v = "${{ steps.v.outputs.version }}"
           $out = "$PWD\dist\OSTranslator-$v-windows-x64-setup.exe"
-          & makensis /V3 "/DVERSION=$v" "/DSTAGE=$env:STAGE" "/DOUTFILE=$out" packaging\windows\ostranslator.nsi
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+          }
+          & $nsis /V3 "/DVERSION=$v" "/DSTAGE=$env:STAGE" "/DOUTFILE=$out" packaging\windows\ostranslator.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis a échoué" }
 
       - name: Archive portable

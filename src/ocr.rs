@@ -1,4 +1,5 @@
 use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -62,7 +63,9 @@ struct AutoLanguage {
 }
 
 pub struct Tesseract {
-    path: String,
+    path: PathBuf,
+    /// Dossier `tessdata` fourni avec l'application (installeur Windows, AppImage).
+    tessdata: Option<PathBuf>,
     languages: String,
     auto: Option<Mutex<AutoLanguage>>,
     psm: u8,
@@ -75,6 +78,11 @@ pub struct Tesseract {
 
 impl Tesseract {
     pub fn new(cfg: &OcrConfig, languages: String) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let (path, tessdata) = locate_tesseract(&cfg.tesseract_path, exe_dir.as_deref());
+        tracing::debug!(?path, ?tessdata, "Tesseract");
         let auto = (languages == "auto").then(|| {
             Mutex::new(AutoLanguage {
                 active: "eng".into(),
@@ -82,7 +90,8 @@ impl Tesseract {
             })
         });
         Self {
-            path: cfg.tesseract_path.clone(),
+            path,
+            tessdata,
             languages,
             auto,
             psm: cfg.psm,
@@ -100,6 +109,9 @@ impl Tesseract {
         let mut cmd = Command::new(&self.path);
         // Un seul thread OpenMP : on lance un processus par capture, inutile de saturer le CPU.
         cmd.env("OMP_THREAD_LIMIT", "1");
+        if let Some(dir) = &self.tessdata {
+            cmd.env("TESSDATA_PREFIX", dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -118,7 +130,7 @@ impl Tesseract {
             .with_context(|| {
                 format!(
                     "Tesseract introuvable (`{}`). Installe-le ou renseigne ocr.tesseract_path.",
-                    self.path
+                    self.path.display()
                 )
             })?;
         let listing = String::from_utf8_lossy(&out.stdout);
@@ -496,6 +508,57 @@ pub fn is_translatable(text: &str) -> bool {
     has_word || lone_short
 }
 
+const TESSERACT_EXE: &str = if cfg!(windows) {
+    "tesseract.exe"
+} else {
+    "tesseract"
+};
+
+/// Trouve l'exécutable Tesseract et, s'il est fourni avec l'application, son dossier `tessdata`.
+///
+/// Un chemin explicite dans la config est utilisé tel quel. Avec la valeur par défaut
+/// (`tesseract`), on cherche dans l'ordre :
+/// 1. une copie à côté de l'exécutable (`tesseract/` pour l'installeur Windows et l'archive
+///    portable, ou dans le même dossier pour l'AppImage) ;
+/// 2. sous Windows, l'installation UB Mannheim dans Program Files ;
+/// 3. sinon `tesseract` via le `PATH`.
+fn locate_tesseract(configured: &str, exe_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    if configured != "tesseract" {
+        return (PathBuf::from(configured), None);
+    }
+    if let Some(dir) = exe_dir {
+        let bundled = [dir.join("tesseract"), dir.to_path_buf()];
+        for base in bundled {
+            let exe = base.join(TESSERACT_EXE);
+            if !exe.is_file() {
+                continue;
+            }
+            let tessdata = [
+                base.join("tessdata"),
+                dir.join("../share/ostranslator/tessdata"),
+            ]
+            .into_iter()
+            .find(|d| d.is_dir());
+            return (exe, tessdata);
+        }
+    }
+    #[cfg(windows)]
+    for var in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(root) = std::env::var_os(var) {
+            let mut exe = PathBuf::from(root);
+            if var == "LOCALAPPDATA" {
+                exe.push("Programs");
+            }
+            exe.push("Tesseract-OCR");
+            exe.push(TESSERACT_EXE);
+            if exe.is_file() {
+                return (exe, None);
+            }
+        }
+    }
+    (PathBuf::from(configured), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +668,34 @@ mod tests {
         assert_eq!(blocks[0].text, "Settings saved. Really saved.");
         assert_eq!(blocks[0].lines, 2);
         assert_eq!(blocks[1].text, "Connection lost.");
+    }
+
+    #[test]
+    fn finds_bundled_tesseract_and_tessdata() {
+        let root = std::env::temp_dir().join(format!("ost-tess-{}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("tesseract/tessdata")).unwrap();
+        std::fs::write(app.join("tesseract").join(TESSERACT_EXE), b"").unwrap();
+
+        let (exe, data) = locate_tesseract("tesseract", Some(&app));
+        assert_eq!(exe, app.join("tesseract").join(TESSERACT_EXE));
+        assert_eq!(data, Some(app.join("tesseract/tessdata")));
+
+        // Chemin explicite : utilisé tel quel, sans tessdata imposé.
+        let (exe, data) = locate_tesseract("/opt/tess", Some(&app));
+        assert_eq!(exe, PathBuf::from("/opt/tess"));
+        assert_eq!(data, None);
+
+        // Disposition AppImage : usr/bin/tesseract + usr/share/ostranslator/tessdata.
+        let bin = root.join("usr/bin");
+        std::fs::create_dir_all(root.join("usr/share/ostranslator/tessdata")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(TESSERACT_EXE), b"").unwrap();
+        let (exe, data) = locate_tesseract("tesseract", Some(&bin));
+        assert_eq!(exe, bin.join(TESSERACT_EXE));
+        assert!(data.unwrap().ends_with("share/ostranslator/tessdata"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

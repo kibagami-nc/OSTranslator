@@ -7,17 +7,57 @@ use raw_window_handle::HasWindowHandle;
 ///
 /// Windows : rend le processus « per-monitor DPI aware ». Sinon, sur un écran à 125 %
 /// ou plus, la capture et les coordonnées des écrans sont virtualisées (mises à l'échelle).
+/// Le build release n'a pas de console (sous-système « windows ») : lancé depuis un
+/// terminal, on se rattache à la console parente pour que `--help`, `--once`,
+/// `--install-libretranslate`, les logs et les erreurs y apparaissent.
 #[cfg(windows)]
 pub fn init_process() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     // Échoue sans conséquence si la sensibilité DPI est déjà définie (manifeste).
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if !cfg!(debug_assertions) && unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+        HAS_CONSOLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(not(windows))]
 pub fn init_process() {}
+
+#[cfg(windows)]
+static HAS_CONSOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Affiche une erreur fatale. Lancée depuis le menu Démarrer ou un raccourci, l'application
+/// n'a pas de terminal où écrire : l'erreur s'affiche alors dans une boîte de dialogue
+/// (Windows) ou une notification (Linux).
+pub fn report_fatal_error(msg: &str) {
+    eprintln!("erreur : {msg}");
+    #[cfg(windows)]
+    if cfg!(not(debug_assertions)) && !HAS_CONSOLE.load(std::sync::atomic::Ordering::Relaxed) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::HSTRING;
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(msg),
+                &HSTRING::from("OSTranslator"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() {
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=OSTranslator", "--icon=ostranslator"])
+                .args(["OSTranslator", msg])
+                .status();
+        }
+    }
+}
 
 /// Prépare la fenêtre overlay. Renvoie `true` si l'OS l'exclut des captures d'écran.
 #[cfg(windows)]

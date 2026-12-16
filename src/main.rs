@@ -104,7 +104,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("erreur : {e:#}");
+            platform::report_fatal_error(&format!("{e:#}"));
             ExitCode::FAILURE
         }
     }

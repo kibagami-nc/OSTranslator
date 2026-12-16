@@ -326,12 +326,25 @@ impl SettingsApp {
             ui.end_row();
 
             ui.label("Agrandissement");
-            ui.add(
-                egui::Slider::new(&mut o.upscale, 1.0..=3.0)
-                    .step_by(0.1)
-                    .suffix("×"),
-            )
-            .on_hover_text("2.0 aide pour le petit texte, mais coûte plus de CPU");
+            ui.horizontal(|ui| {
+                // 0 = automatique : facteur choisi d'après la taille du texte déjà lu.
+                let mut auto = o.upscale <= 0.0;
+                if ui
+                    .checkbox(&mut auto, "Automatique")
+                    .on_hover_text("Agrandit selon la taille du texte déjà lu")
+                    .changed()
+                {
+                    o.upscale = if auto { 0.0 } else { 2.0 };
+                }
+                if !auto {
+                    ui.add(
+                        egui::Slider::new(&mut o.upscale, 1.0..=3.0)
+                            .step_by(0.1)
+                            .suffix("×"),
+                    )
+                    .on_hover_text("2.0 aide pour le petit texte, mais coûte plus de CPU");
+                }
+            });
             ui.end_row();
 
             ui.label("Processus en parallèle");

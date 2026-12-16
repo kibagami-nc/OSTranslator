@@ -327,6 +327,7 @@ struct Engine {
     replay: bool,
     /// Coin de la zone capturée (`capture.region`) sur l'écran.
     origin: (i32, i32),
+    crop_rect: Option<Rect>,
     region_warned: bool,
     /// Rejeu : fichier en cours, pour l'affichage.
     label: Option<String>,
@@ -368,6 +369,7 @@ impl LiveEngine {
             retrack: false,
             replay: self.replay.is_some(),
             origin: (0, 0),
+            crop_rect: None,
             region_warned: false,
             label: None,
         };
@@ -404,6 +406,12 @@ impl LiveEngine {
                 continue;
             }
             was_enabled = true;
+
+            // Sélection de zone à la souris : l'écran est assombri, rien à lire.
+            if e.shared.selecting.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
 
             if source.is_none() {
                 match Source::open_screen(e.monitor_index, e.cfg.capture.fps) {
@@ -509,29 +517,37 @@ impl Engine {
         }
     }
 
-    /// Garde la zone `capture.region` de l'image, s'il y en a une. Tout le moteur travaille
-    /// ensuite dans les coordonnées de cette zone ; `origin` les ramène à l'écran.
+    /// Garde la zone traduite (`capture.region`, ou choisie à la souris) de l'image.
+    /// Tout le moteur travaille ensuite dans les coordonnées de cette zone ;
+    /// `origin` les ramène à l'écran.
     fn crop(&mut self, img: RgbaImage) -> RgbaImage {
-        let Some(r) = self.cfg.capture.region else {
-            self.origin = (0, 0);
-            return img;
-        };
         let (w, h) = img.dimensions();
-        let c = Rect::new(r.x, r.y, r.w as i32, r.h as i32).clamp_to(w, h);
+        let full = Rect::new(0, 0, w as i32, h as i32);
+        let region = *self.shared.region.lock().unwrap();
+        let mut c = match region {
+            Some(r) => Rect::new(r.x, r.y, r.w as i32, r.h as i32).clamp_to(w, h),
+            None => full,
+        };
         if c.w < 8 || c.h < 8 {
             if !self.region_warned {
-                tracing::warn!("capture.region en dehors de l'écran ({w}x{h}), ignorée");
+                tracing::warn!("zone à traduire en dehors de l'écran ({w}x{h}), ignorée");
                 self.region_warned = true;
             }
-            self.origin = (0, 0);
-            return img;
+            c = full;
         }
-        if self.origin != (c.x, c.y) {
-            // La zone a bougé (changement de résolution) : on repart de zéro.
-            self.tracked.clear();
-            self.reference = None;
-            self.prev = None;
+        if self.crop_rect != Some(c) {
+            // Nouvelle zone : on repart de zéro.
+            if self.crop_rect.is_some() {
+                self.tracked.clear();
+                self.reference = None;
+                self.prev = None;
+                self.publish();
+            }
+            self.crop_rect = Some(c);
             self.origin = (c.x, c.y);
+        }
+        if c == full {
+            return img;
         }
         image::imageops::crop_imm(&img, c.x as u32, c.y as u32, c.w as u32, c.h as u32).to_image()
     }

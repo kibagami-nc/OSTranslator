@@ -9,7 +9,7 @@ use image::RgbaImage;
 use xcap::Monitor;
 
 use crate::capture::{self, ChangeDetector};
-use crate::config::Config;
+use crate::config::{Config, Region};
 use crate::ocr::{Tesseract, TextBlock};
 use crate::translate::CachedTranslator;
 use crate::vision::Rect;
@@ -53,6 +53,10 @@ pub struct Shared {
     /// Zones réellement dessinées par l'overlay (pixels physiques). En mode `hide`, le
     /// mode direct les ignore pour ne pas prendre ses propres traductions pour du nouveau texte.
     pub drawn: Mutex<Vec<Rect>>,
+    /// Zone traduite (mode direct), modifiable à la souris pendant l'exécution.
+    pub region: Mutex<Option<Region>>,
+    /// Sélection de zone en cours : l'overlay capte la souris, le moteur attend.
+    pub selecting: AtomicBool,
 }
 
 impl Shared {
@@ -63,6 +67,8 @@ impl Shared {
             quit: AtomicBool::new(false),
             state: Mutex::new(OverlayState::default()),
             drawn: Mutex::new(Vec::new()),
+            region: Mutex::new(None),
+            selecting: AtomicBool::new(false),
         }
     }
 

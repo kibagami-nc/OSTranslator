@@ -59,6 +59,8 @@ background_opacity = 1.0
 font_scale = 1.0
 hotkey_toggle = "Ctrl+Alt+T"
 hotkey_quit = "Ctrl+Alt+Q"
+# Choisir la zone à traduire à la souris (glisser ; un simple clic revient à tout l'écran).
+hotkey_region = "Ctrl+Alt+R"
 start_enabled = true
 # Linux : ouvrir l'overlay via X11/XWayland même sous Wayland (recommandé).
 force_x11 = true

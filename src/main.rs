@@ -177,6 +177,7 @@ fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf]) -> Result<()> {
     }
     anyhow::ensure!(!files.is_empty(), "aucune image à rejouer");
     let shared = Arc::new(Shared::new(true));
+    *shared.region.lock().unwrap() = cfg.capture.region;
     let engine = live::LiveEngine {
         monitor_index: 0,
         processor,

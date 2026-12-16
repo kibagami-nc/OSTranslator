@@ -195,6 +195,8 @@ pub struct OverlayConfig {
     pub font_scale: f32,
     pub hotkey_toggle: String,
     pub hotkey_quit: String,
+    /// Choisir la zone à traduire à la souris (mode direct).
+    pub hotkey_region: String,
     pub start_enabled: bool,
     /// Linux : ouvre l'overlay via X11/XWayland même sous Wayland
     /// (Wayland natif ne permet ni de positionner la fenêtre ni de la garder au premier plan).
@@ -210,6 +212,7 @@ impl Default for OverlayConfig {
             font_scale: 1.0,
             hotkey_toggle: "Ctrl+Alt+T".into(),
             hotkey_quit: "Ctrl+Alt+Q".into(),
+            hotkey_region: "Ctrl+Alt+R".into(),
             start_enabled: true,
             force_x11: true,
             animate: true,
@@ -268,6 +271,7 @@ mod tests {
         assert_eq!(parsed.capture.mode, def.capture.mode);
         assert_eq!(parsed.overlay.hotkey_toggle, def.overlay.hotkey_toggle);
         assert_eq!(parsed.overlay.animate, def.overlay.animate);
+        assert_eq!(parsed.overlay.hotkey_region, def.overlay.hotkey_region);
         assert_eq!(parsed.capture.live, def.capture.live);
         assert_eq!(parsed.capture.fps, def.capture.fps);
         assert_eq!(parsed.capture.settle_ms, def.capture.settle_ms);

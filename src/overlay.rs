@@ -11,7 +11,7 @@ use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::capture::MonitorInfo;
-use crate::config::{CaptureMode, Config, OverlayConfig};
+use crate::config::{CaptureMode, Config, OverlayConfig, Region};
 use crate::live::LiveEngine;
 use crate::pipeline::{Processor, RenderBlock, Shared, Worker};
 use crate::platform;
@@ -41,8 +41,11 @@ pub struct OverlayApp {
     font_scale: f32,
     animate: bool,
     shown: HashMap<u64, Shown>,
-    /// Zone traduite (`capture.region`), encadrée tant que le message de statut est affiché.
-    region: Option<crate::config::Region>,
+    /// Mode direct : la zone traduite peut être choisie à la souris.
+    live: bool,
+    /// Sélection de zone : l'overlay capte-t-il la souris, et où le glisser a commencé.
+    capturing_mouse: bool,
+    drag_start: Option<Pos2>,
     _hotkeys: Option<GlobalHotKeyManager>,
 }
 
@@ -100,6 +103,109 @@ impl OverlayApp {
     }
 }
 
+impl OverlayApp {
+    /// Sélection de la zone à traduire : l'overlay capte la souris le temps d'un glisser.
+    /// Un simple clic revient à tout l'écran ; clic droit ou le raccourci annule.
+    fn region_selection(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        screen: Rect,
+        ppp: f32,
+    ) {
+        let selecting = self.live && self.shared.selecting.load(Ordering::Acquire);
+        if selecting != self.capturing_mouse {
+            self.capturing_mouse = selecting;
+            self.drag_start = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!selecting));
+            if selecting {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if !selecting {
+            return;
+        }
+
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+        let (pos, pressed, down, released, cancel) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.secondary_pressed() || i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if cancel {
+            self.finish_selection(None, false);
+            return;
+        }
+        if pressed {
+            self.drag_start = pos;
+        }
+        let rect = match (self.drag_start, pos) {
+            (Some(a), Some(b)) => Some(Rect::from_two_pos(a, b)),
+            _ => None,
+        };
+        if let Some(r) = rect.filter(|_| down || released) {
+            painter.rect_filled(r, 0.0, Color32::from_white_alpha(18));
+            painter.rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(2.0, Color32::from_rgb(80, 170, 255)),
+                egui::StrokeKind::Outside,
+            );
+            let label = format!("{:.0} × {:.0}", r.width() * ppp, r.height() * ppp);
+            painter.text(
+                r.left_top() - Vec2::new(0.0, 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                label,
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+        if released {
+            let chosen = rect.filter(|r| r.width() * ppp >= 16.0 && r.height() * ppp >= 16.0);
+            let region = chosen.map(|r| Region {
+                x: (r.min.x * ppp).round() as i32,
+                y: (r.min.y * ppp).round() as i32,
+                w: (r.width() * ppp).round() as u32,
+                h: (r.height() * ppp).round() as u32,
+            });
+            self.finish_selection(region, true);
+            return;
+        }
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Glisse pour choisir la zone à traduire\nClic simple : tout l'écran · Clic droit : annuler",
+            FontId::proportional(20.0),
+            Color32::WHITE,
+        );
+        ctx.request_repaint();
+    }
+
+    fn finish_selection(&mut self, region: Option<Region>, apply: bool) {
+        self.drag_start = None;
+        if apply {
+            *self.shared.region.lock().unwrap() = region;
+            self.shared.set_status(
+                match region {
+                    Some(r) => format!(
+                        "Zone : {},{},{},{} (capture.region pour la garder)",
+                        r.x, r.y, r.w, r.h
+                    ),
+                    None => "Zone : tout l'écran".to_string(),
+                },
+                false,
+            );
+        } else {
+            self.shared.set_status("Sélection annulée", false);
+        }
+        self.shared.selecting.store(false, Ordering::Release);
+    }
+}
+
 impl eframe::App for OverlayApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -125,6 +231,8 @@ impl eframe::App for OverlayApp {
             egui::Id::unique("ostranslator"),
         ));
 
+        self.region_selection(&ctx, &painter, screen, ppp);
+
         let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         let blocks = self.shared.state.lock().unwrap().blocks.clone();
         let animating = self.step(&blocks, dt);
@@ -146,7 +254,8 @@ impl eframe::App for OverlayApp {
 
         if let Some(s) = &st.status {
             let age = s.at.elapsed().as_secs_f32();
-            if let Some(r) = self.region.filter(|_| age < STATUS_SECS) {
+            let region = *self.shared.region.lock().unwrap();
+            if let Some(r) = region.filter(|_| age < STATUS_SECS && self.live) {
                 // Juste à l'extérieur de la zone : jamais dans les captures.
                 let rect = Rect::from_min_size(
                     Pos2::new(r.x as f32 / ppp, r.y as f32 / ppp),
@@ -238,7 +347,14 @@ fn setup_hotkeys(
         .hotkey_quit
         .parse()
         .with_context(|| format!("raccourci invalide : {}", cfg.hotkey_quit))?;
+    let region: HotKey = cfg
+        .hotkey_region
+        .parse()
+        .with_context(|| format!("raccourci invalide : {}", cfg.hotkey_region))?;
     let manager = GlobalHotKeyManager::new().context("gestionnaire de raccourcis")?;
+    manager
+        .register(region)
+        .with_context(|| format!("{} déjà utilisé ?", cfg.hotkey_region))?;
     manager
         .register(toggle)
         .with_context(|| format!("{} déjà utilisé ?", cfg.hotkey_toggle))?;
@@ -246,7 +362,7 @@ fn setup_hotkeys(
         .register(quit)
         .with_context(|| format!("{} déjà utilisé ?", cfg.hotkey_quit))?;
 
-    let (toggle_id, quit_id) = (toggle.id(), quit.id());
+    let (toggle_id, quit_id, region_id) = (toggle.id(), quit.id(), region.id());
     GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
         if ev.state() != HotKeyState::Pressed {
             return;
@@ -263,6 +379,11 @@ fn setup_hotkeys(
             );
         } else if ev.id() == quit_id {
             shared.quit.store(true, Ordering::SeqCst);
+        } else if ev.id() == region_id {
+            let was = shared.selecting.fetch_xor(true, Ordering::SeqCst);
+            if was {
+                shared.set_status("Sélection annulée", false);
+            }
         }
         ctx.request_repaint();
     }));
@@ -271,6 +392,7 @@ fn setup_hotkeys(
 
 pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
     let shared = Arc::new(Shared::new(cfg.overlay.start_enabled));
+    *shared.region.lock().unwrap() = cfg.capture.region.filter(|_| cfg.capture.live);
     let scale = if info.scale_factor > 0.0 {
         info.scale_factor
     } else {
@@ -354,8 +476,10 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 Ok(m) => {
                     shared_app.set_status(
                         format!(
-                            "OSTranslator : {} pause/reprise, {} quitter",
-                            cfg.overlay.hotkey_toggle, cfg.overlay.hotkey_quit
+                            "OSTranslator : {} pause/reprise, {} zone, {} quitter",
+                            cfg.overlay.hotkey_toggle,
+                            cfg.overlay.hotkey_region,
+                            cfg.overlay.hotkey_quit
                         ),
                         false,
                     );
@@ -399,7 +523,9 @@ pub fn run(cfg: Config, info: MonitorInfo, processor: Processor) -> Result<()> {
                 font_scale: cfg.overlay.font_scale.clamp(0.3, 4.0),
                 animate: cfg.overlay.animate,
                 shown: HashMap::new(),
-                region: cfg.capture.region.filter(|_| cfg.capture.live),
+                live: cfg.capture.live,
+                capturing_mouse: false,
+                drag_start: None,
                 _hotkeys: hotkeys,
             }))
         }),

@@ -80,6 +80,7 @@ Raccourcis globaux (configurables) :
 | Raccourci | Action |
 |---|---|
 | `Ctrl+Alt+T` | pause / reprise |
+| `Ctrl+Alt+R` | choisir la zone à traduire à la souris (glisser ; clic simple = tout l'écran ; clic droit = annuler) |
 | `Ctrl+Alt+Q` | quitter |
 
 Logs détaillés : `RUST_LOG=ostranslator=debug`.

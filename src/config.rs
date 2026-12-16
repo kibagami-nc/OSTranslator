@@ -94,7 +94,8 @@ pub struct OcrConfig {
     pub psm: u8,
     /// Mots sous ce seuil de confiance (0-100) ignorés.
     pub min_confidence: f32,
-    /// Agrandit l'image avant l'OCR (2.0 aide pour le petit texte, mais coûte plus de CPU).
+    /// Agrandit l'image avant l'OCR. 0 = automatique : facteur choisi d'après la hauteur
+    /// des lignes déjà lues. Sinon facteur fixe (2.0 aide pour le petit texte, plus de CPU).
     pub upscale: f32,
     /// Processus Tesseract lancés en parallèle sur les zones modifiées et sur les bandes
     /// d'une grande zone (0 = automatique).
@@ -108,7 +109,7 @@ impl Default for OcrConfig {
             tesseract_path: "tesseract".into(),
             psm: 3,
             min_confidence: 45.0,
-            upscale: 1.0,
+            upscale: 0.0,
             threads: 0,
         }
     }

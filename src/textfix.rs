@@ -2,7 +2,6 @@
 //!
 //! Toutes les fonctions sont pures et volontairement prudentes : un texte
 //! correct ne doit jamais être abîmé. Le texte CJK passe tel quel.
-#![allow(dead_code)]
 
 /// Mots qui suivent typiquement le pronom anglais « I » : permet de
 /// corriger un « | » isolé sans toucher aux séparateurs de menus.
@@ -273,7 +272,18 @@ pub fn clean(text: &str) -> String {
                     I_FOLLOWERS.contains(&core.to_lowercase().as_str())
                 })
                 .unwrap_or(false);
-            tokens.push(if next_is_follower { "I" } else { "|" }.to_string());
+            // En début de phrase, devant un verbe en minuscules (souvent au passé :
+            // « | waited »), c'est aussi un « I ».
+            let sentence_start =
+                i == 0 || raw[i - 1].ends_with(['.', '!', '?', '"', '\u{201d}', '\u{2026}']);
+            let next_is_verb_like = raw.get(i + 1).is_some_and(|n| {
+                let core: String = n.chars().take_while(|c| c.is_alphabetic()).collect();
+                core.len() >= 3
+                    && core.chars().all(|c| c.is_ascii_lowercase())
+                    && (core.ends_with("ed") || core.ends_with("ll"))
+            });
+            let is_i = next_is_follower || (sentence_start && next_is_verb_like);
+            tokens.push(if is_i { "I" } else { "|" }.to_string());
             continue;
         }
         tokens.push(fix_token(tok));
@@ -432,7 +442,8 @@ pub fn is_garbage_word(word: &str, conf: f32) -> bool {
     if w.is_empty() {
         return true;
     }
-    if w.chars().any(is_cjk) {
+    // Un « | » seul est souvent un « I » mal lu : `clean` décide d'après le contexte.
+    if w.chars().any(is_cjk) || w == "|" {
         return false;
     }
     let total = w.chars().count();
@@ -747,7 +758,7 @@ mod tests {
     fn garbage_word_symbols() {
         assert!(is_garbage_word("", 90.0));
         assert!(is_garbage_word("~", 90.0));
-        assert!(is_garbage_word("|", 90.0));
+        assert!(!is_garbage_word("|", 90.0), "décidé par clean");
         assert!(is_garbage_word("®", 95.0));
         assert!(is_garbage_word(";:,", 95.0));
         assert!(is_garbage_word("-----", 95.0));
@@ -814,5 +825,13 @@ mod tests {
         assert_eq!(garbage_ratio("ab|~"), 0.5);
         assert!(garbage_ratio("~|_ ^\\ ¬ a") > 0.3);
         assert!(garbage_ratio("Score: 100% (+5) #1 @you") < 0.01);
+    }
+
+    #[test]
+    fn pipe_at_sentence_start_before_past_verb() {
+        assert_eq!(clean("Hi. | waited for hours."), "Hi. I waited for hours.");
+        assert_eq!(clean("| walked home"), "I walked home");
+        // Au milieu d'une phrase, on ne devine pas.
+        assert_eq!(clean("File | saved"), "File saved");
     }
 }

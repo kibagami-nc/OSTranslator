@@ -10,6 +10,7 @@ mod ocr;
 mod overlay;
 mod pipeline;
 mod platform;
+mod preprocess;
 mod settings;
 mod textfix;
 mod translate;

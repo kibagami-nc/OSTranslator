@@ -3,12 +3,21 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::{
-    ExtendedColorType, ImageEncoder, RgbaImage,
+    ExtendedColorType, GrayImage, ImageEncoder, RgbaImage,
     codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder},
     imageops,
 };
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::config::OcrConfig;
+use crate::preprocess::{self, PAD, auto_scale, prepare};
+use crate::textfix;
+
+/// Hauteur de ligne supposée tant qu'aucun texte n'a été lu.
+const INITIAL_LINE_HEIGHT: f32 = 18.0;
+/// Blocs dont plus de cette part des caractères sont des symboles parasites : ignorés.
+const MAX_GARBAGE_RATIO: f32 = 0.3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
@@ -20,6 +29,8 @@ pub struct Word {
     pub block: i32,
     pub par: i32,
     pub line: i32,
+    /// Confiance Tesseract (0-100).
+    pub conf: f32,
 }
 
 /// Paragraphe de texte détecté, en pixels de l'image capturée.
@@ -40,7 +51,10 @@ pub struct Tesseract {
     languages: String,
     psm: u8,
     min_conf: f32,
+    /// 0 = automatique (selon la hauteur des lignes déjà lues).
     upscale: f32,
+    /// Hauteur de ligne observée (pixels de la capture), en bits de f32.
+    learned_line_height: AtomicU32,
 }
 
 impl Tesseract {
@@ -50,7 +64,12 @@ impl Tesseract {
             languages,
             psm: cfg.psm,
             min_conf: cfg.min_confidence,
-            upscale: cfg.upscale.clamp(1.0, 4.0),
+            upscale: if cfg.upscale <= 0.0 {
+                0.0
+            } else {
+                cfg.upscale.clamp(1.0, 4.0)
+            },
+            learned_line_height: AtomicU32::new(INITIAL_LINE_HEIGHT.to_bits()),
         }
     }
 
@@ -96,21 +115,55 @@ impl Tesseract {
         Ok(())
     }
 
+    /// Facteur d'agrandissement pour une image `w`×`h`.
+    fn scale_for(&self, w: u32, h: u32) -> f32 {
+        if self.upscale > 0.0 {
+            return self.upscale;
+        }
+        let lh = f32::from_bits(self.learned_line_height.load(Ordering::Relaxed));
+        auto_scale(lh, w, h)
+    }
+
+    /// Mémorise la hauteur de ligne lue (moyenne glissante), pour régler l'agrandissement
+    /// des prochaines images : la taille du texte d'une application change peu.
+    fn learn(&self, blocks: &[TextBlock]) {
+        let mut heights: Vec<f32> = blocks
+            .iter()
+            .filter(|b| b.line_height > 4.0)
+            .map(|b| b.line_height)
+            .collect();
+        if heights.is_empty() {
+            return;
+        }
+        heights.sort_by(f32::total_cmp);
+        let median = heights[heights.len() / 2];
+        let old = f32::from_bits(self.learned_line_height.load(Ordering::Relaxed));
+        let new = old * 0.5 + median * 0.5;
+        self.learned_line_height
+            .store(new.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn recognize(&self, img: &RgbaImage) -> Result<Vec<TextBlock>> {
-        let scaled;
-        let src = if self.upscale > 1.01 {
-            let (w, h) = img.dimensions();
-            scaled = imageops::resize(
-                img,
-                (w as f32 * self.upscale) as u32,
-                (h as f32 * self.upscale) as u32,
-                imageops::FilterType::Triangle,
-            );
-            &scaled
-        } else {
-            img
-        };
-        let png = encode_gray_png(src)?;
+        let (w, h) = img.dimensions();
+        let scale = self.scale_for(w, h);
+        let gray = imageops::grayscale(img);
+        let mut scored = self.run(&prepare(&gray, scale), scale)?;
+        // Sous-titres cerclés de noir : Tesseract voit le contour plutôt que les lettres.
+        // Seconde lecture sur le seul texte clair ; elle remplace la première là où
+        // elle est plus sûre d'elle.
+        if preprocess::outlined_text_likely(&gray) {
+            let extra = self.run(&preprocess::bright_text(&gray, scale), scale)?;
+            scored = merge_passes(scored, extra);
+        }
+        let blocks: Vec<TextBlock> = scored.into_iter().map(|(b, _)| b).collect();
+        self.learn(&blocks);
+        Ok(blocks)
+    }
+
+    /// Lance Tesseract sur une image préparée (agrandie de `scale`, marge `PAD`) et
+    /// ramène les blocs en pixels de l'image d'origine.
+    fn run(&self, prepared: &GrayImage, scale: f32) -> Result<Vec<(TextBlock, f32)>> {
+        let png = encode_gray_png(prepared)?;
         let mut child = self
             .command()
             .args(["stdin", "stdout", "-l", &self.languages, "--psm"])
@@ -135,23 +188,45 @@ impl Tesseract {
             bail!("Tesseract a échoué ({})", out.status);
         }
         let tsv = String::from_utf8_lossy(&out.stdout);
-        let mut blocks = group_blocks(parse_tsv(&tsv, self.min_conf));
-        if self.upscale > 1.01 {
-            let k = 1.0 / self.upscale;
-            for b in &mut blocks {
-                b.x *= k;
-                b.y *= k;
-                b.w *= k;
-                b.h *= k;
-                b.line_height *= k;
-            }
+        let mut blocks = group_scored(parse_tsv(&tsv, self.min_conf));
+        let k = 1.0 / scale;
+        let pad = (PAD as f32 * scale).round();
+        for (b, _) in &mut blocks {
+            b.x = ((b.x - pad) * k).max(0.0);
+            b.y = ((b.y - pad) * k).max(0.0);
+            b.w *= k;
+            b.h *= k;
+            b.line_height *= k;
         }
         Ok(blocks)
     }
 }
 
-fn encode_gray_png(img: &RgbaImage) -> Result<Vec<u8>> {
-    let gray = imageops::grayscale(img);
+/// Fusionne deux lectures : un bloc de `extra` remplace les blocs de `first` qu'il
+/// chevauche s'il est plus fiable (confiance pondérée par la longueur du texte).
+fn merge_passes(
+    first: Vec<(TextBlock, f32)>,
+    extra: Vec<(TextBlock, f32)>,
+) -> Vec<(TextBlock, f32)> {
+    let score = |(b, c): &(TextBlock, f32)| {
+        c * b.text.chars().filter(|c| c.is_alphanumeric()).count() as f32
+    };
+    let mut out = first;
+    for e in extra {
+        let rivals: f32 = out.iter().filter(|o| overlaps(&o.0, &e.0)).map(score).sum();
+        if score(&e) > rivals {
+            out.retain(|o| !overlaps(&o.0, &e.0));
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn overlaps(a: &TextBlock, b: &TextBlock) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn encode_gray_png(gray: &GrayImage) -> Result<Vec<u8>> {
     let mut buf = Cursor::new(Vec::with_capacity(gray.len() / 4));
     PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilter::Sub).write_image(
         gray.as_raw(),
@@ -173,7 +248,7 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
             }
             let text = f[11].trim();
             let conf: f32 = f[10].parse().ok()?;
-            if text.is_empty() || conf < min_conf {
+            if text.is_empty() || conf < min_conf || textfix::is_garbage_word(text, conf) {
                 return None;
             }
             Some(Word {
@@ -185,6 +260,7 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<Word> {
                 y: f[7].parse().ok()?,
                 w: f[8].parse().ok()?,
                 h: f[9].parse().ok()?,
+                conf,
             })
         })
         .collect()
@@ -196,8 +272,14 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Regroupe les mots en paragraphes (même bloc + même paragraphe Tesseract).
+#[cfg(test)]
 pub fn group_blocks(words: Vec<Word>) -> Vec<TextBlock> {
-    let mut blocks: Vec<TextBlock> = Vec::new();
+    group_scored(words).into_iter().map(|(b, _)| b).collect()
+}
+
+/// Comme [`group_blocks`], avec la confiance moyenne des mots de chaque bloc.
+fn group_scored(words: Vec<Word>) -> Vec<(TextBlock, f32)> {
+    let mut blocks: Vec<(TextBlock, f32)> = Vec::new();
     let mut i = 0;
     while i < words.len() {
         let (b, p) = (words[i].block, words[i].par);
@@ -250,55 +332,63 @@ fn split_spaced_lines(par: &[Word]) -> Vec<&[Word]> {
     out
 }
 
-fn make_block(group: &[Word]) -> Option<TextBlock> {
-    {
-        let mut text = String::new();
-        let mut lines = 0usize;
-        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        let mut line_heights: Vec<i32> = Vec::new();
-        let mut cur_line = i32::MIN;
-        let (mut ly0, mut ly1) = (0, 0);
-        let mut prev_char: Option<char> = None;
+fn make_block(group: &[Word]) -> Option<(TextBlock, f32)> {
+    let mut line_texts: Vec<String> = Vec::new();
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let mut line_heights: Vec<i32> = Vec::new();
+    let mut cur_line = i32::MIN;
+    let (mut ly0, mut ly1) = (0, 0);
+    let mut prev_char: Option<char> = None;
 
-        for w in group {
-            x0 = x0.min(w.x);
-            y0 = y0.min(w.y);
-            x1 = x1.max(w.x + w.w);
-            y1 = y1.max(w.y + w.h);
-            if w.line != cur_line {
-                if cur_line != i32::MIN {
-                    line_heights.push(ly1 - ly0);
-                }
-                cur_line = w.line;
-                lines += 1;
-                ly0 = w.y;
-                ly1 = w.y + w.h;
-            } else {
-                ly0 = ly0.min(w.y);
-                ly1 = ly1.max(w.y + w.h);
+    for w in group {
+        x0 = x0.min(w.x);
+        y0 = y0.min(w.y);
+        x1 = x1.max(w.x + w.w);
+        y1 = y1.max(w.y + w.h);
+        if w.line != cur_line {
+            if cur_line != i32::MIN {
+                line_heights.push(ly1 - ly0);
             }
-            // Pas d'espace entre deux caractères CJK adjacents.
-            let first = w.text.chars().next();
-            let glue = matches!((prev_char, first), (Some(a), Some(b)) if is_cjk(a) && is_cjk(b));
-            if !text.is_empty() && !glue {
-                text.push(' ');
-            }
-            text.push_str(&w.text);
-            prev_char = w.text.chars().last();
+            cur_line = w.line;
+            line_texts.push(String::new());
+            prev_char = None;
+            ly0 = w.y;
+            ly1 = w.y + w.h;
+        } else {
+            ly0 = ly0.min(w.y);
+            ly1 = ly1.max(w.y + w.h);
         }
-        line_heights.push(ly1 - ly0);
-
-        let avg_lh = line_heights.iter().sum::<i32>() as f32 / line_heights.len().max(1) as f32;
-        is_translatable(&text).then(|| TextBlock {
-            text,
-            x: x0 as f32,
-            y: y0 as f32,
-            w: (x1 - x0) as f32,
-            h: (y1 - y0) as f32,
-            lines,
-            line_height: avg_lh,
-        })
+        let text = line_texts.last_mut()?;
+        // Pas d'espace entre deux caractères CJK adjacents.
+        let first = w.text.chars().next();
+        let glue = matches!((prev_char, first), (Some(a), Some(b)) if is_cjk(a) && is_cjk(b));
+        if !text.is_empty() && !glue {
+            text.push(' ');
+        }
+        text.push_str(&w.text);
+        prev_char = w.text.chars().last();
     }
+    line_heights.push(ly1 - ly0);
+
+    // Lignes recollées en une phrase (mots coupés en fin de ligne), puis erreurs
+    // d'OCR courantes corrigées : le moteur de traduction reçoit un texte propre.
+    let text = textfix::clean(&textfix::join_lines(&line_texts));
+    let avg_lh = line_heights.iter().sum::<i32>() as f32 / line_heights.len().max(1) as f32;
+    let conf = group.iter().map(|w| w.conf).sum::<f32>() / group.len().max(1) as f32;
+    (is_translatable(&text) && textfix::garbage_ratio(&text) <= MAX_GARBAGE_RATIO).then(|| {
+        (
+            TextBlock {
+                text,
+                x: x0 as f32,
+                y: y0 as f32,
+                w: (x1 - x0) as f32,
+                h: (y1 - y0) as f32,
+                lines: line_texts.len(),
+                line_height: avg_lh,
+            },
+            conf,
+        )
+    })
 }
 
 /// Ignore les blocs sans vrai texte (chiffres, symboles, bruit d'OCR).
@@ -370,6 +460,7 @@ mod tests {
                 block: 1,
                 par: 1,
                 line: 1,
+                conf: 90.0,
             },
             Word {
                 text: "世界".into(),
@@ -380,6 +471,7 @@ mod tests {
                 block: 1,
                 par: 1,
                 line: 1,
+                conf: 90.0,
             },
         ];
         let blocks = group_blocks(words);
@@ -411,6 +503,7 @@ mod tests {
             block: 1,
             par: 1,
             line,
+            conf: 90.0,
         }
     }
 
@@ -430,5 +523,116 @@ mod tests {
         assert_eq!(blocks[0].text, "Settings saved. Really saved.");
         assert_eq!(blocks[0].lines, 2);
         assert_eq!(blocks[1].text, "Connection lost.");
+    }
+}
+
+/// Banc d'essai de l'OCR sur les images de `tests/ocr` (générées par
+/// `scripts/gen_ocr_fixtures.py`). Nécessite Tesseract avec `eng` et `fra` :
+/// `cargo test --release ocr_benchmark -- --ignored --nocapture`.
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::path::Path;
+
+    fn levenshtein(a: &[char], b: &[char]) -> usize {
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.iter().enumerate() {
+            let mut cur = vec![i + 1; b.len() + 1];
+            for (j, cb) in b.iter().enumerate() {
+                cur[j + 1] = (prev[j] + usize::from(ca != cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1);
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+
+    /// Taux d'erreur par caractère (0 = parfait, 1 = rien de juste).
+    fn cer(got: &str, expected: &str) -> f32 {
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (g, e): (Vec<char>, Vec<char>) = (
+            norm(got).chars().collect(),
+            norm(expected).chars().collect(),
+        );
+        (levenshtein(&g, &e) as f32 / e.len().max(1) as f32).min(1.0)
+    }
+
+    /// Recadre au plus près du texte, comme les zones modifiées du mode direct.
+    fn tight_crop(img: &RgbaImage) -> RgbaImage {
+        let gray = imageops::grayscale(img);
+        let bg = preprocess::border_background(&gray) as i32;
+        let (w, h) = gray.dimensions();
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for (x, y, p) in gray.enumerate_pixels() {
+            if (p.0[0] as i32 - bg).abs() > 60 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return img.clone();
+        }
+        imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image()
+    }
+
+    fn read_text(ocr: &Tesseract, img: &RgbaImage) -> String {
+        let mut blocks = ocr.recognize(img).unwrap();
+        blocks.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
+        blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    #[ignore]
+    fn ocr_benchmark() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ocr");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .collect();
+        paths.sort();
+        let upscale: f32 = std::env::var("OSTR_BENCH_UPSCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        let (mut total_full, mut total_crop) = (0.0, 0.0);
+        for p in &paths {
+            let expected = std::fs::read_to_string(p.with_extension("txt")).unwrap();
+            let name = p.file_stem().unwrap().to_string_lossy().to_string();
+            let lang = if name.contains("_fr") { "fra" } else { "eng" };
+            let cfg = OcrConfig {
+                upscale,
+                ..OcrConfig::default()
+            };
+            let img = image::open(p).unwrap().to_rgba8();
+            // Instance neuve par image : la hauteur de ligne apprise ne fuit pas.
+            let full = cer(
+                &read_text(&Tesseract::new(&cfg, lang.into()), &img),
+                &expected,
+            );
+            let crop = cer(
+                &read_text(&Tesseract::new(&cfg, lang.into()), &tight_crop(&img)),
+                &expected,
+            );
+            println!("{name:<24} pleine={full:.3} recadrée={crop:.3}");
+            if std::env::var("OSTR_BENCH_SHOW").is_ok() {
+                println!("  {}", read_text(&Tesseract::new(&cfg, lang.into()), &img));
+            }
+            total_full += full;
+            total_crop += crop;
+        }
+        let n = paths.len().max(1) as f32;
+        println!(
+            "CER moyen : pleine={:.4} recadrée={:.4}",
+            total_full / n,
+            total_crop / n
+        );
     }
 }

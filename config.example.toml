@@ -37,8 +37,9 @@ tesseract_path = "tesseract"
 # 3 = segmentation auto, 11 = texte épars (interfaces, jeux).
 psm = 3
 min_confidence = 45.0
-# Agrandissement avant OCR : 2.0 aide pour le petit texte (plus lent).
-upscale = 1.0
+# Agrandissement avant OCR : 0 = automatique (selon la taille du texte lu),
+# sinon facteur fixe (2.0 aide pour le petit texte, mais plus lent).
+upscale = 0.0
 # Processus Tesseract en parallèle sur les zones modifiées et les bandes d'une grande
 # zone (0 = automatique).
 threads = 0

@@ -104,7 +104,7 @@ Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 
 - `ocr.languages` : langues Tesseract du texte source (`eng`, `jpn`, `chi_sim`, `eng+fra`...). Par défaut, déduit de `translate.source_lang`.
 - `ocr.psm = 11` : meilleur pour les interfaces et les jeux (texte épars).
-- `ocr.upscale = 2.0` : aide pour le petit texte, au prix de plus de CPU.
+- `ocr.upscale` : `0` (par défaut) choisit l'agrandissement d'après la taille du texte déjà lu ; `2.0` force un agrandissement fixe.
 - `capture.region` (ou `--region X,Y,L,H`) : ne traduit qu'une partie de l'écran, en pixels relatifs à l'écran. Moins de CPU et des relectures plus rapides, idéal pour les sous-titres d'un jeu ou d'une vidéo. La zone est encadrée quelques secondes au démarrage. Mode direct uniquement.
 - `capture.fps` : images par seconde du mode direct (15). 20 à 30 rend le suivi plus fluide, au prix d'un peu de CPU.
 - `capture.settle_ms` / `capture.max_wait_ms` : délai d'immobilité avant relecture, et délai maximal si l'écran bouge en continu (vidéo sous-titrée : baisser `max_wait_ms`).

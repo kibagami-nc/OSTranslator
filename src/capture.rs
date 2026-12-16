@@ -1,4 +1,6 @@
-use anyhow::{Context, Result, anyhow};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
 use image::RgbaImage;
 use xcap::Monitor;
 
@@ -58,6 +60,138 @@ pub fn select_monitor(index: Option<usize>) -> Result<(Monitor, MonitorInfo)> {
     let monitor = monitors.swap_remove(idx);
     let info = describe(idx, &monitor)?;
     Ok((monitor, info))
+}
+
+/// Session Wayland (la capture directe y est souvent refusée, sous GNOME notamment).
+pub fn is_wayland() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland"))
+}
+
+/// Flux d'images continu, quand il vaut mieux que des captures successives :
+/// Windows (DXGI, rapide), ou Wayland quand la capture directe est refusée (portail
+/// ScreenCast : le système demande quel écran partager). `None` : captures successives.
+pub fn open_stream(
+    monitor: &Monitor,
+    fps: u32,
+) -> Result<Option<(xcap::VideoRecorder, xcap::FrameReceiver)>> {
+    #[cfg(windows)]
+    {
+        let opts = xcap::VideoRecorderOptions::default().fps(fps.clamp(1, 60));
+        match monitor
+            .video_recorder_with_options(opts)
+            .and_then(|(rec, rx)| rec.start().map(|()| (rec, rx)))
+        {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => {
+                tracing::warn!("enregistreur vidéo indisponible ({e}), captures successives");
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fps;
+        if !is_wayland() {
+            return Ok(None);
+        }
+        let direct = monitor.capture_image();
+        if direct.is_ok() {
+            return Ok(None);
+        }
+        tracing::info!(
+            "capture directe refusée par Wayland ({}), passage par le portail de partage d'écran",
+            direct.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+        let (rec, rx) = monitor.video_recorder().map_err(|e| {
+            anyhow!(
+                "partage d'écran refusé ou indisponible ({e}). Sous Wayland, accepte la \
+                 demande de partage et choisis l'écran entier, ou ouvre une session X11."
+            )
+        })?;
+        rec.start().context("démarrage du flux de capture")?;
+        Ok(Some((rec, rx)))
+    }
+}
+
+/// Dernière image disponible du flux (les plus anciennes sont jetées), en attendant
+/// au plus `wait`. `Err(())` : flux arrêté.
+pub fn latest_frame(
+    rx: &xcap::FrameReceiver,
+    wait: Duration,
+) -> std::result::Result<Option<xcap::Frame>, ()> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    let mut latest = None;
+    loop {
+        match rx.try_recv() {
+            Ok(f) => latest = Some(f),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return Err(()),
+        }
+    }
+    if latest.is_some() {
+        return Ok(latest);
+    }
+    match rx.recv_timeout(wait) {
+        Ok(f) => Ok(Some(f)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(()),
+    }
+}
+
+/// Image du flux → image RGBA à la taille physique de l'écran.
+pub fn frame_to_image(
+    frame: xcap::Frame,
+    monitor: &Monitor,
+    size: (u32, u32),
+) -> Result<RgbaImage> {
+    let (w, h) = (frame.width, frame.height);
+    let Some(img) = RgbaImage::from_raw(w, h, frame.raw) else {
+        // Image HDR (pas de RGBA 8 bits) : capture classique.
+        return monitor.capture_image().context("capture impossible");
+    };
+    if (w, h) == size || size.0 == 0 || size.1 == 0 {
+        return Ok(img);
+    }
+    // Flux à une autre échelle (écran à mise à l'échelle) : on le ramène à la taille de
+    // l'écran pour que les traductions tombent au bon endroit. Proportions différentes :
+    // c'est une fenêtre qui a été partagée, pas l'écran.
+    let ratio = |a: u32, b: u32| a as f64 / b as f64;
+    if (ratio(w, h) - ratio(size.0, size.1)).abs() > 0.02 {
+        bail!(
+            "la zone partagée ({w}x{h}) n'est pas l'écran ({}x{}) : relance et choisis l'écran entier",
+            size.0,
+            size.1
+        );
+    }
+    Ok(image::imageops::resize(
+        &img,
+        size.0,
+        size.1,
+        image::imageops::FilterType::Triangle,
+    ))
+}
+
+/// Une seule capture (`--once`), par le portail si la capture directe est refusée.
+pub fn grab(monitor: &Monitor) -> Result<RgbaImage> {
+    let direct = monitor.capture_image();
+    if let Ok(img) = direct {
+        return Ok(img);
+    }
+    let size = (monitor.width()?, monitor.height()?);
+    match open_stream(monitor, 5)? {
+        Some((rec, rx)) => {
+            let frame = rx.recv_timeout(Duration::from_secs(10));
+            let _ = rec.stop();
+            frame_to_image(
+                frame.context("aucune image reçue du partage d'écran")?,
+                monitor,
+                size,
+            )
+        }
+        None => direct.context("capture de l'écran"),
+    }
 }
 
 /// Détecte un changement significatif entre deux captures successives.

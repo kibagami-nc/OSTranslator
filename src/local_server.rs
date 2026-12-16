@@ -312,6 +312,20 @@ pub fn install() -> Result<()> {
     let dir = venv_dir().context("dossier de données introuvable")?;
     let python = find_python()?;
     println!("Python : {}", python.join(" "));
+    // Environnement laissé à moitié créé par un essai raté (pip absent) : on repart de zéro.
+    if let Some(py) = venv_bin("python") {
+        let has_pip = Command::new(&py)
+            .args(["-m", "pip", "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_pip {
+            println!("Environnement incomplet, recréation : {}", dir.display());
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("suppression de {}", dir.display()))?;
+        }
+    }
     if venv_bin("python").is_none() {
         println!("Création de l'environnement : {}", dir.display());
         let status = Command::new(&python[0])
@@ -321,7 +335,8 @@ pub fn install() -> Result<()> {
             .status()
             .context("création de l'environnement Python")?;
         if !status.success() {
-            bail!("échec de `python -m venv` ({status})");
+            let _ = std::fs::remove_dir_all(&dir);
+            bail!("échec de `python -m venv` ({status}){}", VENV_HINT);
         }
     }
     let py = venv_bin("python").context("environnement Python incomplet")?;
@@ -387,11 +402,14 @@ fn find_python() -> Result<Vec<String>> {
             return Ok(c.iter().map(|s| s.to_string()).collect());
         }
     }
-    bail!(
-        "aucun Python 3.8 à 3.13 avec le module venv trouvé. Installe Python 3.12 \
-         (python.org, ou paquets python3 et python3-venv sous Linux), puis relance."
-    )
+    bail!("aucun Python 3.8 à 3.13 utilisable pour créer un environnement.{VENV_HINT}")
 }
+
+#[cfg(windows)]
+const VENV_HINT: &str = " Installe Python 3.12 depuis python.org, puis relance.";
+#[cfg(not(windows))]
+const VENV_HINT: &str = " Sous Debian/Ubuntu : `sudo apt install python3-venv` \
+     (ou python3.12-venv selon ta version), puis relance.";
 
 #[cfg(test)]
 mod tests {

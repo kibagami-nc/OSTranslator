@@ -181,7 +181,7 @@ fn run(cli: Cli) -> Result<()> {
     let (monitor, info) = capture::select_monitor(cfg.capture.monitor)?;
 
     if cli.once {
-        let img = monitor.capture_image().context("capture de l'écran")?;
+        let img = capture::grab(&monitor)?;
         print_blocks(&processor.process(&img)?);
         return Ok(());
     }

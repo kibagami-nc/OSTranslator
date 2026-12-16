@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use image::RgbaImage;
 use xcap::Monitor;
 
@@ -47,8 +47,12 @@ pub struct LiveEngine {
     pub replay: Option<Vec<PathBuf>>,
 }
 
-/// Source d'images. Sous Windows, l'enregistreur DXGI de xcap (ne livre une image que si
-/// l'écran change) ; ailleurs, ou en cas d'échec, des captures successives cadencées.
+/// Source d'images.
+/// - Windows : enregistreur DXGI de xcap (une image seulement quand l'écran change).
+/// - Linux Wayland, quand la capture directe est refusée (GNOME) : flux du portail
+///   ScreenCast via PipeWire. Le système demande une fois quel écran partager.
+/// - Ailleurs, ou en cas d'échec : captures successives cadencées.
+///
 /// `Replay` rejoue des fichiers image (`--replay`), pour tester sans écran.
 struct Source {
     kind: Kind,
@@ -59,7 +63,8 @@ struct Source {
 enum Kind {
     Screen {
         monitor: Monitor,
-        #[cfg(windows)]
+        /// Taille physique de l'écran : les images du flux y sont ramenées.
+        size: (u32, u32),
         recorder: Option<(xcap::VideoRecorder, xcap::FrameReceiver)>,
     },
     Replay {
@@ -71,25 +76,12 @@ enum Kind {
 
 impl Source {
     fn open_screen(index: usize, fps: u32) -> Result<Source> {
-        let (monitor, _) = capture::select_monitor(Some(index))?;
-        #[cfg(windows)]
-        let recorder = {
-            let opts = xcap::VideoRecorderOptions::default().fps(fps.clamp(1, 60));
-            match monitor
-                .video_recorder_with_options(opts)
-                .and_then(|(rec, rx)| rec.start().map(|()| (rec, rx)))
-            {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    tracing::warn!("enregistreur vidéo indisponible ({e}), captures successives");
-                    None
-                }
-            }
-        };
+        let (monitor, info) = capture::select_monitor(Some(index))?;
+        let recorder = capture::open_stream(&monitor, fps)?;
         Ok(Source {
             kind: Kind::Screen {
                 monitor,
-                #[cfg(windows)]
+                size: (info.width, info.height),
                 recorder,
             },
             period: Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64),
@@ -109,44 +101,45 @@ impl Source {
         }
     }
 
-    /// Image suivante, ou `None` si rien de neuf pendant une période.
-    /// En rejeu, on ne passe au fichier suivant que lorsque le moteur est au repos (`idle`).
-    fn next_frame(&mut self, idle: bool) -> Result<Option<(RgbaImage, Option<String>)>> {
-        #[cfg(windows)]
-        if let Kind::Screen {
-            recorder: recorder @ Some(_),
-            monitor,
-        } = &mut self.kind
-        {
-            use std::sync::mpsc::RecvTimeoutError;
-            let rx = &recorder.as_ref().expect("motif Some").1;
-            match rx.recv_timeout(self.period) {
-                Ok(frame) => {
-                    let (w, h) = (frame.width, frame.height);
-                    if let Some(img) = RgbaImage::from_raw(w, h, frame.raw) {
-                        return Ok(Some((img, None)));
-                    }
-                    // Image HDR (pas de RGBA 8 bits) : capture classique.
-                    let img = monitor.capture_image().context("capture impossible")?;
-                    return Ok(Some((img, None)));
-                }
-                Err(RecvTimeoutError::Timeout) => return Ok(None),
-                Err(RecvTimeoutError::Disconnected) => {
-                    tracing::warn!("enregistreur vidéo arrêté, passage aux captures successives");
-                    *recorder = None;
-                }
-            }
-        }
+    fn pace(&mut self) {
         let now = Instant::now();
         if self.next_at > now {
             std::thread::sleep(self.next_at - now);
         }
         self.next_at = (self.next_at + self.period).max(Instant::now());
+    }
+
+    /// Image suivante, ou `None` si rien de neuf pendant une période.
+    /// En rejeu, on ne passe au fichier suivant que lorsque le moteur est au repos (`idle`).
+    fn next_frame(&mut self, idle: bool) -> Result<Option<(RgbaImage, Option<String>)>> {
+        self.pace();
+        let period = self.period;
         match &mut self.kind {
-            Kind::Screen { monitor, .. } => monitor
-                .capture_image()
-                .context("capture impossible")
-                .map(|img| Some((img, None))),
+            Kind::Screen {
+                monitor,
+                size,
+                recorder,
+            } => {
+                if let Some((_, rx)) = recorder.as_ref() {
+                    match capture::latest_frame(rx, period) {
+                        Ok(Some(frame)) => {
+                            return capture::frame_to_image(frame, monitor, *size)
+                                .map(|img| Some((img, None)));
+                        }
+                        Ok(None) => return Ok(None),
+                        Err(()) => {
+                            tracing::warn!(
+                                "flux de capture arrêté, passage aux captures successives"
+                            );
+                            *recorder = None;
+                        }
+                    }
+                }
+                monitor
+                    .capture_image()
+                    .context("capture impossible")
+                    .map(|img| Some((img, None)))
+            }
             Kind::Replay {
                 files,
                 next,
@@ -171,15 +164,27 @@ impl Source {
         matches!(&self.kind, Kind::Replay { files, next, .. } if *next >= files.len())
     }
 
+    /// Image prise maintenant (mode hide : juste après avoir effacé l'overlay).
     fn capture_now(&self) -> Result<RgbaImage> {
         match &self.kind {
+            Kind::Screen {
+                monitor,
+                size,
+                recorder: Some((_, rx)),
+            } => {
+                // On jette les images en attente : elles datent d'avant l'effacement.
+                while rx.try_recv().is_ok() {}
+                match rx.recv_timeout(Duration::from_millis(800)) {
+                    Ok(frame) => capture::frame_to_image(frame, monitor, *size),
+                    Err(_) => bail!("le flux de capture ne livre plus d'image"),
+                }
+            }
             Kind::Screen { monitor, .. } => monitor.capture_image().context("capture impossible"),
             Kind::Replay { current, .. } => current.clone().context("aucune image rejouée"),
         }
     }
 }
 
-#[cfg(windows)]
 impl Drop for Source {
     fn drop(&mut self) {
         if let Kind::Screen {
@@ -420,6 +425,13 @@ impl LiveEngine {
             }
 
             if source.is_none() {
+                if capture::is_wayland() {
+                    e.shared.set_status(
+                        "Si le système demande quel écran partager, choisis l'écran entier",
+                        false,
+                    );
+                    (e.wake)();
+                }
                 match Source::open_screen(e.monitor_index, e.cfg.capture.fps) {
                     Ok(s) => source = Some(s),
                     Err(err) => {

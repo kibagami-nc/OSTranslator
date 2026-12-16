@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OSTranslator
+GenericName=Traducteur d'écran
+Comment=Traduit en direct le texte affiché à l'écran
+Exec=ostranslator
+Icon=ostranslator
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=traduction;translate;ocr;overlay;

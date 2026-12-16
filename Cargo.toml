@@ -40,3 +40,22 @@ ksni = { version = "0.3.9", features = ["blocking"] }
 [target."cfg(windows)".dependencies]
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 tray-icon = { version = "0.28.0", default-features = false }
+
+# Paquet .deb (cargo deb). Tesseract vient des dépôts de la distribution.
+[package.metadata.deb]
+maintainer = "Manley.B"
+section = "utils"
+depends = "$auto, tesseract-ocr, tesseract-ocr-eng"
+recommends = "python3-venv"
+suggests = "tesseract-ocr-fra, tesseract-ocr-jpn, tesseract-ocr-chi-sim, tesseract-ocr-kor"
+extended-description = """\
+Overlay transparent qui traduit en direct le texte affiché à l'écran : capture, \
+OCR Tesseract, traduction (LibreTranslate local ou DeepL) et affichage par-dessus \
+le texte d'origine."""
+assets = [
+    ["target/release/ostranslator", "usr/bin/", "755"],
+    ["packaging/linux/ostranslator.desktop", "usr/share/applications/", "644"],
+    ["assets/ostranslator.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["config.example.toml", "usr/share/doc/ostranslator/", "644"],
+    ["README.md", "usr/share/doc/ostranslator/", "644"],
+]

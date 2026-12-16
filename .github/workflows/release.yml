@@ -1,0 +1,206 @@
+name: Release
+
+# Un tag vX.Y.Z publie une release GitHub avec les installeurs.
+# Un push qui modifie l'empaquetage, ou un lancement manuel, construit et teste les paquets
+# sans rien publier (ils restent téléchargeables dans les artefacts du workflow).
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - "packaging/**"
+      - "assets/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Langues Tesseract ajoutées aux paquets autonomes (tessdata_fast), en plus de eng et osd.
+  TESS_LANGS: fra deu spa ita por rus jpn chi_sim chi_tra kor
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux (.deb, AppImage, tar.gz)
+    # La plus ancienne image disponible : les binaires tournent aussi sur les distributions plus récentes.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        id: v
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Dépendances système
+        run: |
+          # Tesseract 5 (Ubuntu 22.04 n'a que la 4.1), embarqué dans l'AppImage.
+          sudo add-apt-repository -y ppa:alex-p/tesseract-ocr5
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev \
+            libxcb1-dev libxkbcommon-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev \
+            tesseract-ocr tesseract-ocr-eng file python3-pil fonts-dejavu-core
+
+      - name: Compilation
+        run: cargo build --release --locked
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      - name: Paquet .deb
+        run: |
+          mkdir -p dist
+          cargo deb --no-build --deb-version "${{ steps.v.outputs.version }}" -o dist/
+
+      - name: AppImage
+        run: packaging/linux/build-appimage.sh "${{ steps.v.outputs.version }}" $TESS_LANGS
+
+      - name: Archive tar.gz
+        run: |
+          d="ostranslator-${{ steps.v.outputs.version }}-linux-x86_64"
+          mkdir -p "$d"
+          cp target/release/ostranslator config.example.toml README.md LICENSE "$d/"
+          tar czf "dist/$d.tar.gz" "$d"
+
+      - name: Test de l'AppImage (Tesseract embarqué, sans celui du système)
+        run: |
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw, ImageFont
+          f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
+          img = Image.new("RGB", (900, 200), (250, 250, 250))
+          ImageDraw.Draw(img).text((40, 60), "Les paramètres ont été enregistrés.", font=f, fill=(20, 20, 20))
+          img.save("sample.png")
+          PY
+          sudo mv /usr/bin/tesseract /usr/bin/tesseract.off
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/*.AppImage --image sample.png --engine debug --source fr --target en | tee out.txt
+          sudo mv /usr/bin/tesseract.off /usr/bin/tesseract
+          grep -q "paramètres" out.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows (installeur, zip portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        id: v
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Compilation
+        run: cargo build --release --locked
+
+      - name: Tesseract (UB Mannheim)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dest = "$env:RUNNER_TEMP\tesseract"
+          gh release download -R UB-Mannheim/tesseract --pattern "tesseract-ocr-w64-setup-*.exe" -D "$env:RUNNER_TEMP\tess-dl"
+          if ($LASTEXITCODE -eq 0) {
+            $setup = Get-ChildItem "$env:RUNNER_TEMP\tess-dl\*.exe" | Select-Object -First 1
+            Start-Process -Wait -FilePath $setup.FullName -ArgumentList "/S", "/D=$dest"
+          } else {
+            choco install tesseract -y --no-progress
+            Copy-Item -Recurse "C:\Program Files\Tesseract-OCR" $dest
+          }
+          if (-not (Test-Path "$dest\tesseract.exe")) { throw "Tesseract introuvable après installation" }
+          foreach ($l in $env:TESS_LANGS.Split(" ")) {
+            $f = "$dest\tessdata\$l.traineddata"
+            if (-not (Test-Path $f)) {
+              Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$l.traineddata" -OutFile $f
+            }
+          }
+          # Désinstalleur de Tesseract inutile dans notre copie.
+          Remove-Item -ErrorAction SilentlyContinue "$dest\tesseract-uninstall.exe"
+          & "$dest\tesseract.exe" --version
+          "TESS_DIR=$dest" >> $env:GITHUB_ENV
+
+      - name: Préparation des fichiers
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\stage"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\ostranslator.exe, config.example.toml, README.md, LICENSE $stage
+          Copy-Item -Recurse $env:TESS_DIR "$stage\tesseract"
+          "STAGE=$stage" >> $env:GITHUB_ENV
+
+      - name: Test (Tesseract embarqué)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 900, 200
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::White)
+          $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAlias
+          $font = New-Object System.Drawing.Font "Arial", 20
+          $g.DrawString("Settings have been saved.", $font, [System.Drawing.Brushes]::Black, 40, 60)
+          $bmp.Save("$env:RUNNER_TEMP\sample.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          # Sous-système « windows » : on lit la sortie via un pipe.
+          $out = & "$env:STAGE\ostranslator.exe" --image "$env:RUNNER_TEMP\sample.png" --engine debug --target fr 2>&1 | Out-String
+          Write-Output $out
+          if ($out -notmatch "\[fr\] Settings") { throw "OCR avec le Tesseract embarqué en échec" }
+
+      - name: Installeur NSIS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $v = "${{ steps.v.outputs.version }}"
+          $out = "$PWD\dist\OSTranslator-$v-windows-x64-setup.exe"
+          & makensis /V3 "/DVERSION=$v" "/DSTAGE=$env:STAGE" "/DOUTFILE=$out" packaging\windows\ostranslator.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis a échoué" }
+
+      - name: Archive portable
+        shell: pwsh
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          Compress-Archive -Path "$env:STAGE\*" -DestinationPath "dist\OSTranslator-$v-windows-x64-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publication
+    if: github.ref_type == 'tag'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Sommes de contrôle
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -4,6 +4,45 @@ Traduit en direct le texte affiché à l'écran. Une fenêtre transparente, touj
 
 Écrit en Rust, fonctionne sous **Linux** (X11, et Wayland via XWayland) et **Windows 10/11**.
 
+## Installation
+
+Les installeurs sont publiés sur la page [Releases](https://github.com/kibagami-nc/OSTranslator/releases/latest).
+
+### Windows 10/11 (64 bits)
+
+1. Télécharger `OSTranslator-<version>-windows-x64-setup.exe` et le lancer. Windows SmartScreen peut avertir que l'éditeur est inconnu : « Informations complémentaires » puis « Exécuter quand même ».
+2. Tesseract OCR est **inclus** (anglais, français, allemand, espagnol, italien, portugais, russe, japonais, chinois simplifié et traditionnel, coréen) : rien d'autre à installer pour l'OCR.
+3. Pour la traduction hors ligne, lancer une fois **Menu Démarrer > OSTranslator > Installer la traduction hors ligne (LibreTranslate)** (Python 3.8 à 3.13 requis, voir [python.org](https://www.python.org/downloads/windows/)). Sinon, utiliser DeepL (voir [Moteur de traduction](#moteur-de-traduction)).
+4. Lancer **OSTranslator** depuis le menu Démarrer. L'option « Ajouter au PATH » de l'installeur permet aussi de taper `ostranslator ...` dans un terminal.
+
+Sans installation : `OSTranslator-<version>-windows-x64-portable.zip`, à décompresser n'importe où (Tesseract inclus dans le sous-dossier `tesseract`).
+
+La désinstallation (Paramètres > Applications) garde la configuration et LibreTranslate, dans `%APPDATA%\ostranslator` et `%LOCALAPPDATA%\ostranslator`.
+
+### Linux
+
+**Debian, Ubuntu, Mint, Pop!_OS** : paquet `.deb`, qui installe aussi Tesseract depuis les dépôts.
+
+```sh
+sudo apt install ./ostranslator_<version>_amd64.deb
+sudo apt install tesseract-ocr-fra   # autres langues source au besoin : -jpn, -chi-sim, -kor...
+```
+
+**Autres distributions** : AppImage, avec Tesseract et les mêmes langues que sous Windows intégrés.
+
+```sh
+chmod +x OSTranslator-<version>-x86_64.AppImage
+./OSTranslator-<version>-x86_64.AppImage --target fr
+```
+
+Si l'AppImage refuse de démarrer faute de FUSE : `sudo apt install libfuse2` (ou `--appimage-extract-and-run`).
+
+Une archive `ostranslator-<version>-linux-x86_64.tar.gz` contient aussi le binaire seul (Tesseract à installer, voir [Prérequis](#prérequis)).
+
+Dans tous les cas, `ostranslator --install-libretranslate` installe la traduction hors ligne (une seule fois).
+
+Chaque release fournit `SHA256SUMS.txt` pour vérifier les téléchargements (`sha256sum -c SHA256SUMS.txt --ignore-missing`).
+
 ## Fonctionnement
 
 Mode direct (par défaut, `capture.live = true`) :
@@ -25,12 +64,14 @@ Mode direct (par défaut, `capture.live = true`) :
 
 ### Tesseract (les deux OS)
 
+Déjà inclus dans l'installeur Windows, l'archive portable et l'AppImage, et installé avec le paquet `.deb`. À installer soi-même seulement pour l'archive `tar.gz` ou une compilation depuis les sources. OSTranslator cherche d'abord un Tesseract livré à côté de son exécutable, puis (sous Windows) dans `C:\Program Files\Tesseract-OCR`, puis dans le `PATH`.
+
 | OS | Installation |
 |---|---|
 | Debian/Ubuntu | `sudo apt install tesseract-ocr tesseract-ocr-eng` (+ `tesseract-ocr-fra`, `-chi-sim`, `-jpn`...) |
 | Arch | `sudo pacman -S tesseract tesseract-data-eng` |
 | Fedora | `sudo dnf install tesseract tesseract-langpack-eng` |
-| Windows | Installeur [UB Mannheim](https://github.com/UB-Mannheim/tesseract/wiki), cocher les langues voulues, puis ajouter `C:\Program Files\Tesseract-OCR` au `PATH` (ou renseigner `ocr.tesseract_path`) |
+| Windows | Installeur [UB Mannheim](https://github.com/UB-Mannheim/tesseract/wiki), cocher les langues voulues. Détecté automatiquement dans `C:\Program Files\Tesseract-OCR`, sinon renseigner `ocr.tesseract_path` |
 
 Vérifier avec `tesseract --list-langs`.
 
@@ -47,7 +88,7 @@ Vérifier avec `tesseract --list-langs`.
 - **DeepL** : meilleure qualité, clé API gratuite sur deepl.com (500 000 caractères/mois). Les clés gratuites finissent par `:fx`.
 - **debug** : ne traduit pas, préfixe le texte avec `[fr]`. Pour tester sans clé.
 
-### Compilation
+### Compilation depuis les sources
 
 Rust stable (édition 2024).
 
@@ -61,6 +102,8 @@ Rust stable (édition 2024).
 ```sh
 cargo build --release
 ```
+
+Empaquetage local : `cargo deb` (paquet `.deb`, outil [cargo-deb](https://crates.io/crates/cargo-deb)), `packaging/linux/build-appimage.sh [version] [langues...]` (AppImage) et `packaging/windows/ostranslator.nsi` (installeur NSIS). Le workflow `Release` construit tout à chaque tag `vX.Y.Z` et publie la release.
 
 ## Utilisation
 

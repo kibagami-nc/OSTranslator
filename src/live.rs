@@ -577,7 +577,8 @@ impl Engine {
         let mask = self.mask();
 
         let moved = match &self.prev {
-            Some(p) => DiffGrid::compute(p, &gray, &mask).is_none_or(|d| d.any()),
+            Some(p) => DiffGrid::compute(p, &gray, &mask)
+                .is_none_or(|d| !self.significant(d.regions()).is_empty()),
             None => true,
         };
         if moved {
@@ -600,7 +601,8 @@ impl Engine {
         self.retrack = false;
 
         let differs = match &self.reference {
-            Some(r) => DiffGrid::compute(r, &gray, &mask).is_none_or(|d| d.any()),
+            Some(r) => DiffGrid::compute(r, &gray, &mask)
+                .is_none_or(|d| !self.significant(d.regions()).is_empty()),
             None => true,
         };
         if differs {
@@ -624,6 +626,17 @@ impl Engine {
         if self.tracked.len() != before {
             self.publish_as("dérangés");
         }
+    }
+
+    /// Zones modifiées assez grandes pour compter : un curseur qui clignote, une icône
+    /// animée ou un compteur ne relancent pas l'OCR. La référence n'est pas avancée pour
+    /// autant : des petits changements qui s'accumulent (frappe) finissent par compter.
+    fn significant(&self, regions: Vec<Rect>) -> Vec<Rect> {
+        let min = self.cfg.capture.min_change_px as i32;
+        regions
+            .into_iter()
+            .filter(|r| r.w > min || r.h > min)
+            .collect()
     }
 
     /// Recale chaque bloc sur sa nouvelle position ; retire ceux dont le texte a disparu.
@@ -740,7 +753,7 @@ impl Engine {
         let crops = match &self.reference {
             Some(r) if r.same_geometry(&gray) && r.src == gray.src => {
                 let grid = DiffGrid::compute(r, &gray, &[])?;
-                let regions = grid.regions();
+                let regions = self.significant(grid.regions());
                 if regions.is_empty() {
                     return None;
                 }

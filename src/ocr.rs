@@ -205,9 +205,53 @@ pub fn group_blocks(words: Vec<Word>) -> Vec<TextBlock> {
         while j < words.len() && words[j].block == b && words[j].par == p {
             j += 1;
         }
-        let group = &words[i..j];
+        let par = &words[i..j];
         i = j;
+        for group in split_spaced_lines(par) {
+            if let Some(b) = make_block(group) {
+                blocks.push(b);
+            }
+        }
+    }
+    blocks
+}
 
+/// Coupe un paragraphe Tesseract là où deux lignes sont nettement espacées : des lignes
+/// séparées d'un vide plus grand qu'une demi-ligne sont des textes distincts (messages,
+/// boutons). Sans ça, le regroupement varie d'une relecture à l'autre.
+fn split_spaced_lines(par: &[Word]) -> Vec<&[Word]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut k = 0;
+    // (y0, y1) de la ligne précédente
+    let mut prev: Option<(i32, i32)> = None;
+    while k < par.len() {
+        let line = par[k].line;
+        let mut e = k;
+        let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+        while e < par.len() && par[e].line == line {
+            y0 = y0.min(par[e].y);
+            y1 = y1.max(par[e].y + par[e].h);
+            e += 1;
+        }
+        if let Some((py0, py1)) = prev {
+            let lh = ((py1 - py0) + (y1 - y0)) / 2;
+            if y0 - py1 > lh / 2 {
+                out.push(&par[start..k]);
+                start = k;
+            }
+        }
+        prev = Some((y0, y1));
+        k = e;
+    }
+    if start < par.len() {
+        out.push(&par[start..]);
+    }
+    out
+}
+
+fn make_block(group: &[Word]) -> Option<TextBlock> {
+    {
         let mut text = String::new();
         let mut lines = 0usize;
         let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -245,24 +289,39 @@ pub fn group_blocks(words: Vec<Word>) -> Vec<TextBlock> {
         line_heights.push(ly1 - ly0);
 
         let avg_lh = line_heights.iter().sum::<i32>() as f32 / line_heights.len().max(1) as f32;
-        if is_translatable(&text) {
-            blocks.push(TextBlock {
-                text,
-                x: x0 as f32,
-                y: y0 as f32,
-                w: (x1 - x0) as f32,
-                h: (y1 - y0) as f32,
-                lines,
-                line_height: avg_lh,
-            });
-        }
+        is_translatable(&text).then(|| TextBlock {
+            text,
+            x: x0 as f32,
+            y: y0 as f32,
+            w: (x1 - x0) as f32,
+            h: (y1 - y0) as f32,
+            lines,
+            line_height: avg_lh,
+        })
     }
-    blocks
 }
 
 /// Ignore les blocs sans vrai texte (chiffres, symboles, bruit d'OCR).
+/// Vrai texte, pas du bruit d'OCR (icônes, bordures lues comme `. re)` ou `fe GB 28 om`),
+/// ni un nombre ou un compteur (`59s`, `1m 0s`).
 pub fn is_translatable(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphabetic()).count() >= 2
+    let cjk = text.chars().filter(|c| is_cjk(*c)).count();
+    if cjk >= 2 {
+        return true;
+    }
+    let visible: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let letters = visible.iter().filter(|c| c.is_alphabetic()).count();
+    if letters < 2 || letters * 2 < visible.len() {
+        return false;
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    // Au moins un mot de 3 lettres ou plus...
+    let has_word = tokens
+        .iter()
+        .any(|t| t.chars().filter(|c| c.is_alphabetic()).count() >= 3);
+    // ...ou un seul mot court entièrement alphabétique (« OK », « Go »).
+    let lone_short = tokens.len() == 1 && tokens[0].chars().all(char::is_alphabetic);
+    has_word || lone_short
 }
 
 #[cfg(test)]
@@ -334,5 +393,42 @@ mod tests {
         assert!(!is_translatable("1234"));
         assert!(!is_translatable("--- |"));
         assert!(!is_translatable("a"));
+        assert!(!is_translatable("fe GB 28 om"));
+        assert!(!is_translatable(". re)"));
+        assert!(!is_translatable("1m 0s"));
+        assert!(!is_translatable("59s"));
+        assert!(is_translatable("Connection lost, retrying soon."));
+        assert!(is_translatable("Level 12"));
+    }
+
+    fn word(text: &str, x: i32, y: i32, line: i32) -> Word {
+        Word {
+            text: text.into(),
+            x,
+            y,
+            w: 60,
+            h: 40,
+            block: 1,
+            par: 1,
+            line,
+        }
+    }
+
+    #[test]
+    fn spaced_lines_of_one_paragraph_are_split() {
+        // Deux lignes collées (même paragraphe), puis une ligne loin en dessous.
+        let words = vec![
+            word("Settings", 100, 190, 1),
+            word("saved.", 170, 190, 1),
+            word("Really", 100, 235, 2),
+            word("saved.", 170, 235, 2),
+            word("Connection", 100, 400, 3),
+            word("lost.", 170, 400, 3),
+        ];
+        let blocks = group_blocks(words);
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0].text, "Settings saved. Really saved.");
+        assert_eq!(blocks[0].lines, 2);
+        assert_eq!(blocks[1].text, "Connection lost.");
     }
 }

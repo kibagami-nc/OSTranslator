@@ -204,6 +204,7 @@ impl DiffGrid {
         })
     }
 
+    #[cfg(test)]
     pub fn any(&self) -> bool {
         self.dirty.iter().any(|d| *d)
     }

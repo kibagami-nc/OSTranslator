@@ -172,6 +172,9 @@ pub struct CaptureConfig {
     pub max_wait_ms: u64,
     /// Distance maximale (pixels) à laquelle un bloc est recherché d'une image à l'autre.
     pub track_radius: u32,
+    /// Une zone modifiée plus petite que ce carré (pixels) est ignorée : curseur
+    /// clignotant, icône animée, compteur de secondes.
+    pub min_change_px: u32,
     /// Mode `hide` uniquement : relecture périodique sous les traductions (0 = jamais).
     pub hide_refresh_ms: u64,
     /// Intervalle du mode non direct.
@@ -193,6 +196,7 @@ impl Default for CaptureConfig {
             settle_ms: 150,
             max_wait_ms: 800,
             track_radius: 240,
+            min_change_px: 48,
             hide_refresh_ms: 2500,
             interval_ms: 1000,
             change_threshold: 0.003,
@@ -298,6 +302,7 @@ mod tests {
         assert_eq!(parsed.capture.settle_ms, def.capture.settle_ms);
         assert_eq!(parsed.capture.max_wait_ms, def.capture.max_wait_ms);
         assert_eq!(parsed.capture.track_radius, def.capture.track_radius);
+        assert_eq!(parsed.capture.min_change_px, def.capture.min_change_px);
         assert_eq!(parsed.capture.hide_refresh_ms, def.capture.hide_refresh_ms);
         assert_eq!(parsed.ocr.threads, def.ocr.threads);
     }

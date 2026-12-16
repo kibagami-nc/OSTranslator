@@ -54,6 +54,9 @@ settle_ms = 150
 max_wait_ms = 800
 # Distance maximale (pixels) parcourue par un texte entre deux images pour être suivi.
 track_radius = 240
+# Changements plus petits que ce carré (pixels) ignorés : curseur clignotant, icône
+# animée, compteur. 0 = tout relire.
+min_change_px = 48
 # Mode hide : relecture périodique du texte caché sous les traductions (0 = jamais).
 hide_refresh_ms = 2500
 # Mode non direct uniquement.

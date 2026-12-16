@@ -24,8 +24,8 @@ permissions:
 jobs:
   linux:
     name: Linux (.deb, AppImage, tar.gz)
-    # La plus ancienne image disponible : les binaires tournent aussi sur les distributions plus récentes.
-    runs-on: ubuntu-22.04
+    # libspa/pipewire 0.10 demandent PipeWire >= 1.0 : Ubuntu 24.04 minimum.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -42,8 +42,6 @@ jobs:
 
       - name: Dépendances système
         run: |
-          # Tesseract 5 (Ubuntu 22.04 n'a que la 4.1), embarqué dans l'AppImage.
-          sudo add-apt-repository -y ppa:alex-p/tesseract-ocr5
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libclang-dev libpipewire-0.3-dev libdbus-1-dev \
@@ -119,15 +117,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $dest = "$env:RUNNER_TEMP\tesseract"
+          $pf = "C:\Program Files\Tesseract-OCR"
           gh release download -R UB-Mannheim/tesseract --pattern "tesseract-ocr-w64-setup-*.exe" -D "$env:RUNNER_TEMP\tess-dl"
           if ($LASTEXITCODE -eq 0) {
             $setup = Get-ChildItem "$env:RUNNER_TEMP\tess-dl\*.exe" | Select-Object -First 1
-            Start-Process -Wait -FilePath $setup.FullName -ArgumentList "/S", "/D=$dest"
-          } else {
-            choco install tesseract -y --no-progress
-            Copy-Item -Recurse "C:\Program Files\Tesseract-OCR" $dest
+            Write-Output "Installeur : $($setup.Name)"
+            $p = Start-Process -Wait -PassThru -FilePath $setup.FullName -ArgumentList "/S"
+            Write-Output "Code de sortie : $($p.ExitCode)"
+            # L'installeur peut rendre la main avant d'avoir fini de copier.
+            for ($i = 0; $i -lt 60 -and -not (Test-Path "$pf\tesseract.exe"); $i++) { Start-Sleep 2 }
           }
-          if (-not (Test-Path "$dest\tesseract.exe")) { throw "Tesseract introuvable après installation" }
+          if (-not (Test-Path "$pf\tesseract.exe")) {
+            choco install tesseract -y --no-progress
+          }
+          if (-not (Test-Path "$pf\tesseract.exe")) { throw "Tesseract introuvable après installation" }
+          Copy-Item -Recurse $pf $dest
           foreach ($l in $env:TESS_LANGS.Split(" ")) {
             $f = "$dest\tessdata\$l.traineddata"
             if (-not (Test-Path $f)) {

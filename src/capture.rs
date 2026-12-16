@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbaImage;
@@ -72,16 +74,13 @@ pub fn is_wayland() -> bool {
 /// Flux d'images continu, quand il vaut mieux que des captures successives :
 /// Windows (DXGI, rapide), ou Wayland quand la capture directe est refusée (portail
 /// ScreenCast : le système demande quel écran partager). `None` : captures successives.
-pub fn open_stream(
-    monitor: &Monitor,
-    fps: u32,
-) -> Result<Option<(xcap::VideoRecorder, xcap::FrameReceiver)>> {
+pub fn open_stream(monitor: &Monitor, fps: u32) -> Result<Option<FrameStream>> {
     #[cfg(windows)]
     {
         let opts = xcap::VideoRecorderOptions::default().fps(fps.clamp(1, 60));
         match monitor
             .video_recorder_with_options(opts)
-            .and_then(|(rec, rx)| rec.start().map(|()| (rec, rx)))
+            .and_then(|(rec, rx)| rec.start().map(|()| FrameStream::new(rec, rx)))
         {
             Ok(r) => Ok(Some(r)),
             Err(e) => {
@@ -111,32 +110,91 @@ pub fn open_stream(
             )
         })?;
         rec.start().context("démarrage du flux de capture")?;
-        Ok(Some((rec, rx)))
+        Ok(Some(FrameStream::new(rec, rx)))
     }
 }
 
-/// Dernière image disponible du flux (les plus anciennes sont jetées), en attendant
-/// au plus `wait`. `Err(())` : flux arrêté.
-pub fn latest_frame(
-    rx: &xcap::FrameReceiver,
-    wait: Duration,
-) -> std::result::Result<Option<xcap::Frame>, ()> {
-    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-    let mut latest = None;
-    loop {
-        match rx.try_recv() {
-            Ok(f) => latest = Some(f),
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => return Err(()),
+/// Flux d'images relevé en continu par un thread : chaque image est datée à son
+/// arrivée, ce qui permet d'attendre une image postérieure à un instant donné (mode hide :
+/// une image prise après l'effacement de l'overlay, pas une image encore en file).
+pub struct FrameStream {
+    recorder: xcap::VideoRecorder,
+    slot: Arc<(Mutex<Slot>, Condvar)>,
+    alive: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Slot {
+    frame: Option<(Instant, xcap::Frame)>,
+    closed: bool,
+}
+
+impl FrameStream {
+    pub fn new(recorder: xcap::VideoRecorder, rx: xcap::FrameReceiver) -> FrameStream {
+        let slot: Arc<(Mutex<Slot>, Condvar)> = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (slot2, alive2) = (slot.clone(), alive.clone());
+        std::thread::Builder::new()
+            .name("ostranslator-stream".into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                while alive2.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(frame) => {
+                            let (lock, cv) = &*slot2;
+                            lock.lock().unwrap().frame = Some((Instant::now(), frame));
+                            cv.notify_all();
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                let (lock, cv) = &*slot2;
+                lock.lock().unwrap().closed = true;
+                cv.notify_all();
+            })
+            .expect("thread du flux de capture");
+        FrameStream {
+            recorder,
+            slot,
+            alive,
         }
     }
-    if latest.is_some() {
-        return Ok(latest);
+
+    /// Image la plus récente arrivée après `after` (n'importe laquelle si `None`), en
+    /// attendant au plus `wait`. `Err(())` : flux arrêté.
+    pub fn take(
+        &self,
+        after: Option<Instant>,
+        wait: Duration,
+    ) -> std::result::Result<Option<xcap::Frame>, ()> {
+        let deadline = Instant::now() + wait;
+        let (lock, cv) = &*self.slot;
+        let mut slot = lock.lock().unwrap();
+        loop {
+            if slot.closed {
+                return Err(());
+            }
+            let fresh = slot
+                .frame
+                .as_ref()
+                .is_some_and(|(at, _)| after.is_none_or(|a| *at >= a));
+            if fresh {
+                return Ok(slot.frame.take().map(|(_, f)| f));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            slot = cv.wait_timeout(slot, deadline - now).unwrap().0;
+        }
     }
-    match rx.recv_timeout(wait) {
-        Ok(f) => Ok(Some(f)),
-        Err(RecvTimeoutError::Timeout) => Ok(None),
-        Err(RecvTimeoutError::Disconnected) => Err(()),
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let _ = self.recorder.stop();
     }
 }
 
@@ -181,9 +239,8 @@ pub fn grab(monitor: &Monitor) -> Result<RgbaImage> {
     }
     let size = (monitor.width()?, monitor.height()?);
     match open_stream(monitor, 5)? {
-        Some((rec, rx)) => {
-            let frame = rx.recv_timeout(Duration::from_secs(10));
-            let _ = rec.stop();
+        Some(stream) => {
+            let frame = stream.take(None, Duration::from_secs(10)).ok().flatten();
             frame_to_image(
                 frame.context("aucune image reçue du partage d'écran")?,
                 monitor,

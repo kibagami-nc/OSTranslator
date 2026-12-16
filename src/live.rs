@@ -65,7 +65,7 @@ enum Kind {
         monitor: Monitor,
         /// Taille physique de l'écran : les images du flux y sont ramenées.
         size: (u32, u32),
-        recorder: Option<(xcap::VideoRecorder, xcap::FrameReceiver)>,
+        recorder: Option<capture::FrameStream>,
     },
     Replay {
         files: Vec<PathBuf>,
@@ -120,8 +120,8 @@ impl Source {
                 size,
                 recorder,
             } => {
-                if let Some((_, rx)) = recorder.as_ref() {
-                    match capture::latest_frame(rx, period) {
+                if let Some(stream) = recorder.as_ref() {
+                    match stream.take(None, period) {
                         Ok(Some(frame)) => {
                             return capture::frame_to_image(frame, monitor, *size)
                                 .map(|img| Some((img, None)));
@@ -164,35 +164,21 @@ impl Source {
         matches!(&self.kind, Kind::Replay { files, next, .. } if *next >= files.len())
     }
 
-    /// Image prise maintenant (mode hide : juste après avoir effacé l'overlay).
-    fn capture_now(&self) -> Result<RgbaImage> {
+    /// Image prise maintenant. Avec un flux, la première image arrivée après `after`
+    /// (mode hide : une fois l'overlay effacé à l'écran).
+    fn capture_now(&self, after: Instant) -> Result<RgbaImage> {
         match &self.kind {
             Kind::Screen {
                 monitor,
                 size,
-                recorder: Some((_, rx)),
-            } => {
-                // On jette les images en attente : elles datent d'avant l'effacement.
-                while rx.try_recv().is_ok() {}
-                match rx.recv_timeout(Duration::from_millis(800)) {
-                    Ok(frame) => capture::frame_to_image(frame, monitor, *size),
-                    Err(_) => bail!("le flux de capture ne livre plus d'image"),
-                }
-            }
+                recorder: Some(stream),
+            } => match stream.take(Some(after), Duration::from_millis(1000)) {
+                Ok(Some(frame)) => capture::frame_to_image(frame, monitor, *size),
+                Ok(None) => bail!("pas d'image du flux de capture après l'effacement de l'overlay"),
+                Err(()) => bail!("le flux de capture s'est arrêté"),
+            },
             Kind::Screen { monitor, .. } => monitor.capture_image().context("capture impossible"),
             Kind::Replay { current, .. } => current.clone().context("aucune image rejouée"),
-        }
-    }
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        if let Kind::Screen {
-            recorder: Some((rec, _)),
-            ..
-        } = &self.kind
-        {
-            let _ = rec.stop();
         }
     }
 }
@@ -236,6 +222,15 @@ fn disturbed(block: &Rect, line_height: f32, regions: &[Rect]) -> bool {
     regions
         .iter()
         .any(|r| r.intersects(&ring) && r.area() * 2 >= block.area())
+}
+
+/// Texte comparable : minuscules, lettres et chiffres seulement (l'OCR varie sur la
+/// ponctuation et les espaces).
+fn normalize(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 struct Job {
@@ -704,20 +699,25 @@ impl Engine {
             return self.latest.clone();
         }
         let must_hide = !self.shared.drawn.lock().unwrap().is_empty();
-        if must_hide {
-            self.shared
-                .hidden_for_capture
-                .store(true, Ordering::Release);
-            (self.wake)();
-            std::thread::sleep(Duration::from_millis(self.cfg.capture.hide_delay_ms));
+        if !must_hide && let Some(latest) = &self.latest {
+            // Rien à l'écran : la dernière image est déjà propre.
+            self.last_clean = Instant::now();
+            return Some(latest.clone());
         }
-        let captured = src.capture_now();
-        if must_hide {
-            self.shared
-                .hidden_for_capture
-                .store(false, Ordering::Release);
-            (self.wake)();
-        }
+        let hide_delay = Duration::from_millis(self.cfg.capture.hide_delay_ms);
+        let hidden_at = Instant::now();
+        self.shared
+            .hidden_for_capture
+            .store(true, Ordering::Release);
+        (self.wake)();
+        std::thread::sleep(hide_delay);
+        // Une image du flux arrivée avant que l'effacement soit affiché contiendrait encore
+        // les traductions : on exige une image postérieure à la moitié du délai.
+        let captured = src.capture_now(hidden_at + hide_delay / 2);
+        self.shared
+            .hidden_for_capture
+            .store(false, Ordering::Release);
+        (self.wake)();
         self.last_clean = Instant::now();
         match captured {
             Ok(img) => {
@@ -806,7 +806,36 @@ impl Engine {
         }
         self.tracked = kept;
 
+        // Garde-fou : si une image « propre » contenait encore l'overlay, l'OCR relit nos
+        // propres traductions. On ne les retraduit jamais.
+        let ours: Vec<String> = self
+            .tracked
+            .iter()
+            .chain(&removed)
+            .map(|t| normalize(&t.block.text))
+            .collect();
         for mut b in blocks {
+            let n = normalize(&b.source);
+            if !n.is_empty()
+                && ours
+                    .iter()
+                    .any(|o| *o == n || (n.len() > 12 && o.contains(&n)))
+            {
+                tracing::debug!(
+                    "bloc ignoré (traduction déjà affichée relue) : {}",
+                    b.source
+                );
+                continue;
+            }
+            tracing::debug!(
+                "bloc [{:.0},{:.0} {:.0}x{:.0}] {} → {}",
+                b.x,
+                b.y,
+                b.w,
+                b.h,
+                b.source,
+                b.text
+            );
             let rect = Rect::new(b.x as i32, b.y as i32, b.w.ceil() as i32, b.h.ceil() as i32);
             // Même texte au même endroit qu'avant : on garde l'identifiant (pas de clignotement).
             let reuse = removed.iter().position(|old| {
@@ -852,6 +881,15 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_ignores_case_spaces_and_punctuation() {
+        assert_eq!(
+            normalize("Les paramètres ont été enregistrés."),
+            normalize("les  paramètres ont été enregistrés")
+        );
+        assert_ne!(normalize("Game Over"), normalize("Jeu terminé"));
+    }
 
     #[test]
     fn small_nearby_change_does_not_disturb_a_block() {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::{Engine, TranslateConfig};
+use crate::disk_cache::{self, DiskCache};
 use crate::local_server::{self, NotReady, ServerState};
 use std::sync::Arc;
 
@@ -266,11 +267,16 @@ impl Translator for LibreTranslate {
 
 // ---------------------------------------------------------------------------
 
-/// Cache devant un moteur : un texte déjà vu n'est jamais retraduit.
+/// Cache devant un moteur : un texte déjà vu n'est jamais retraduit. Quand il est
+/// plein, les entrées les plus anciennes sont oubliées. Avec un [`DiskCache`], les
+/// traductions survivent d'une session à l'autre.
 pub struct CachedTranslator {
     inner: Box<dyn Translator>,
     cache: HashMap<String, String>,
+    /// Ordre d'insertion des clés de `cache`, la plus ancienne en tête.
+    order: VecDeque<String>,
     capacity: usize,
+    disk: Option<DiskCache>,
 }
 
 impl CachedTranslator {
@@ -278,13 +284,46 @@ impl CachedTranslator {
         Self {
             inner,
             cache: HashMap::new(),
-            capacity,
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+            disk: None,
         }
+    }
+
+    /// Cache selon la configuration : persistant sur disque si `persistent_cache`
+    /// (sauf moteur `debug`), chargé avec les traductions des sessions précédentes.
+    pub fn for_config(inner: Box<dyn Translator>, cfg: &TranslateConfig) -> Self {
+        let capacity = disk_cache::DEFAULT_CAPACITY;
+        let mut t = Self::new(inner, capacity);
+        if let Some((disk, entries)) = DiskCache::for_config(cfg, capacity) {
+            for (src, dst) in entries {
+                t.insert(src, dst);
+            }
+            t.disk = Some(disk);
+        }
+        t
     }
 
     /// Traduction déjà connue, sans appel réseau.
     pub fn cached(&self, text: &str) -> Option<&str> {
         self.cache.get(text).map(String::as_str)
+    }
+
+    fn insert(&mut self, src: String, dst: String) {
+        if let Some(v) = self.cache.get_mut(&src) {
+            *v = dst;
+            return;
+        }
+        while self.cache.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.cache.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(src.clone());
+        self.cache.insert(src, dst);
     }
 
     pub fn translate(&mut self, texts: &[String]) -> Result<Vec<String>> {
@@ -294,17 +333,37 @@ impl CachedTranslator {
                 missing.push(t.clone());
             }
         }
-        if !missing.is_empty() {
-            let translated = self.inner.translate(&missing)?;
-            if self.cache.len() + missing.len() > self.capacity {
-                self.cache.clear();
-            }
-            self.cache.extend(missing.into_iter().zip(translated));
+        // Résultat calculé avant l'insertion : un lot plus grand que la capacité
+        // évincerait ses propres premières traductions.
+        let mut fresh: HashMap<&str, &str> = HashMap::new();
+        let translated = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.translate(&missing)?
+        };
+        for (src, dst) in missing.iter().zip(&translated) {
+            fresh.insert(src, dst);
         }
-        Ok(texts
+        let out = texts
             .iter()
-            .map(|t| self.cache.get(t).cloned().unwrap_or_else(|| t.clone()))
-            .collect())
+            .map(|t| {
+                fresh
+                    .get(t.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| self.cache.get(t).cloned())
+                    .unwrap_or_else(|| t.clone())
+            })
+            .collect();
+        if !missing.is_empty() {
+            let batch: Vec<(String, String)> = missing.into_iter().zip(translated).collect();
+            if let Some(disk) = &mut self.disk {
+                disk.append(&batch);
+            }
+            for (src, dst) in batch {
+                self.insert(src, dst);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -369,6 +428,25 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], ["hello", "world"]);
         assert_eq!(calls[1], ["new"]);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entries_when_full() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut t = CachedTranslator::new(Box::new(Counting(calls.clone())), 2);
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(t.translate(&s(&["a", "b"])).unwrap(), ["A", "B"]);
+        assert_eq!(t.translate(&s(&["c"])).unwrap(), ["C"]);
+        assert_eq!(t.cached("a"), None);
+        assert_eq!(t.cached("b"), Some("B"));
+        assert_eq!(t.cached("c"), Some("C"));
+        // Lot plus grand que la capacité : toutes les traductions sont renvoyées.
+        assert_eq!(
+            t.translate(&s(&["x", "y", "z", "x"])).unwrap(),
+            ["X", "Y", "Z", "X"]
+        );
+        assert_eq!(t.cache.len(), 2);
+        assert_eq!(t.order.len(), 2);
     }
 
     #[test]

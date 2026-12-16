@@ -3,6 +3,7 @@
 
 mod capture;
 mod config;
+mod disk_cache;
 mod live;
 mod local_server;
 mod ocr;
@@ -299,7 +300,7 @@ fn build_processor(
     let engine = translate::build(&cfg.translate, server)?;
     Ok(Processor {
         ocr,
-        translator: translate::CachedTranslator::new(engine, 5000),
+        translator: translate::CachedTranslator::for_config(engine, &cfg.translate),
         threads: cfg.ocr.worker_threads(),
     })
 }

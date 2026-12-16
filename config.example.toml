@@ -25,6 +25,9 @@ server_port = 5000
 # server_languages = "en,ja,fr"
 # Délai maximal de démarrage, en secondes (le premier lancement télécharge les modèles).
 server_timeout_s = 900
+# Garde les traductions sur disque d'une session à l'autre : un texte déjà traduit
+# ne repasse jamais par le réseau (~/.cache/ostranslator, %LOCALAPPDATA%\ostranslator).
+persistent_cache = true
 
 [ocr]
 # Langues Tesseract du texte à lire (ex: "eng", "eng+fra", "chi_sim", "jpn").

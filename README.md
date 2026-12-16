@@ -12,7 +12,7 @@ Mode direct (par défaut, `capture.live = true`) :
 2. **Suivi** : chaque image est réduite en niveaux de gris (≈ 3 ms en 1080p). Les traductions affichées sont recalées sur leur texte d'origine à chaque image, ce qui leur permet de suivre un défilement ou une fenêtre déplacée sans attendre l'OCR. Une traduction dont le texte a changé ou disparu est retirée tout de suite.
 3. **Zones modifiées** : l'image est comparée à la dernière image lue. Seules les zones qui ont changé sont relues, élargies aux paragraphes qu'elles touchent.
 4. **OCR** avec Tesseract, lancé dès que l'écran est immobile depuis `settle_ms` (150 ms), ou au plus tard après `max_wait_ms` s'il bouge sans arrêt. Les zones sont lues en parallèle par plusieurs processus Tesseract (`ocr.threads`) ; une grande zone (l'écran entier à la première passe) est découpée en bandes horizontales entre les lignes de texte, lues elles aussi en parallèle.
-5. **Traduction** (DeepL ou LibreTranslate) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau.
+5. **Traduction** (DeepL ou LibreTranslate) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau, même lors d'une session précédente (cache sur disque, `translate.persistent_cache`).
 6. **Overlay** (`egui`) : chaque traduction est dessinée à l'emplacement du texte d'origine, avec un léger glissement quand elle bouge et un fondu quand elle apparaît ou disparaît (`overlay.animate`).
 
 `capture.live = false` revient à l'ancien fonctionnement : une passe complète toutes les `interval_ms`.
@@ -110,6 +110,7 @@ Voir [`config.example.toml`](config.example.toml). Réglages utiles :
 - `capture.settle_ms` / `capture.max_wait_ms` : délai d'immobilité avant relecture, et délai maximal si l'écran bouge en continu (vidéo sous-titrée : baisser `max_wait_ms`).
 - `capture.track_radius` : distance maximale (pixels) qu'un texte peut parcourir d'une image à l'autre en restant suivi.
 - `capture.mode` : `auto`, `exclude` (Windows) ou `hide`.
+- `translate.persistent_cache` : garde les traductions sur disque (`~/.cache/ostranslator/`, `%LOCALAPPDATA%\ostranslator\`), un fichier par moteur et paire de langues. `false` pour un cache en mémoire seulement.
 - `capture.live = false` et `capture.interval_ms` : ancien mode, une passe complète par intervalle.
 
 ## Limitations connues

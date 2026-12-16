@@ -45,6 +45,8 @@ pub struct TranslateConfig {
     pub server_languages: Option<String>,
     /// Délai maximal de démarrage (le premier lancement télécharge les modèles).
     pub server_timeout_s: u64,
+    /// Garde les traductions sur disque d'une session à l'autre (sauf moteur `debug`).
+    pub persistent_cache: bool,
 }
 
 impl Default for TranslateConfig {
@@ -60,6 +62,7 @@ impl Default for TranslateConfig {
             server_port: 5000,
             server_languages: None,
             server_timeout_s: 900,
+            persistent_cache: true,
         }
     }
 }

@@ -193,6 +193,9 @@ struct Tracked {
     /// Publication du bloc : pendant son apparition, l'overlay n'a pas encore fini de le
     /// dessiner et les captures (mode hide) changent à cause de lui.
     since: Instant,
+    /// Ancienne traduction gardée à l'écran pendant que la suite de la relecture se
+    /// traduit : remplacée (ou retirée) par le dernier envoi.
+    stale: bool,
 }
 
 impl Tracked {
@@ -610,6 +613,15 @@ impl Engine {
         self.latest = Some((Arc::new(img), gray));
     }
 
+    /// Retire les anciennes traductions gardées pendant une relecture qui a échoué.
+    fn drop_stale(&mut self) {
+        let before = self.tracked.len();
+        self.tracked.retain(|t| !t.stale);
+        if self.tracked.len() != before {
+            self.publish_as("anciens retirés");
+        }
+    }
+
     /// Mode hide : impossible de voir le texte sous une traduction, mais si tout ce qui
     /// l'entoure bouge (défilement, fenêtre déplacée), elle n'est plus à sa place.
     /// On la retire ; la relecture suivante la remettra au bon endroit.
@@ -777,6 +789,7 @@ impl Engine {
         let blocks = match done.result {
             Ok(b) => b,
             Err(e) if e.downcast_ref::<NotReady>().is_some() => {
+                self.drop_stale();
                 // Serveur de traduction local en cours de démarrage : message neutre,
                 // nouvel essai dans une seconde.
                 self.shared.set_status(e.to_string(), false);
@@ -787,6 +800,7 @@ impl Engine {
             }
             Err(e) => {
                 tracing::warn!("{e:#}");
+                self.drop_stale();
                 self.shared.set_status(format!("{e:#}"), true);
                 if self.replay {
                     // Rejeu : pas de nouvel essai, l'erreur est rendue par `--replay`.
@@ -806,7 +820,9 @@ impl Engine {
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for t in self.tracked.drain(..) {
-            if done.replace && done.crops.iter().any(|c| c.intersects(&t.rect())) {
+            // Second envoi : les anciennes traductions gardées en attendant cèdent la place.
+            let stale = !done.replace && t.stale;
+            if stale || done.replace && done.crops.iter().any(|c| c.intersects(&t.rect())) {
                 removed.push(t);
             } else {
                 kept.push(t);
@@ -815,12 +831,18 @@ impl Engine {
         self.tracked = kept;
 
         // Garde-fou : si une image « propre » contenait encore l'overlay, l'OCR relit nos
-        // propres traductions. On ne les retraduit jamais.
+        // propres traductions. On ne les retraduit jamais. Une traduction qui contient
+        // encore son texte d'origine (nom propre, mot non traduit) ne compte pas : relire
+        // l'original serait confondu avec elle.
         let ours: Vec<String> = self
             .tracked
             .iter()
             .chain(&removed)
-            .map(|t| normalize(&t.block.text))
+            .filter_map(|t| {
+                let text = normalize(&t.block.text);
+                let source = normalize(&t.block.source);
+                (!text.contains(&source)).then_some(text)
+            })
             .collect();
         for mut b in blocks {
             let n = normalize(&b.source);
@@ -865,7 +887,21 @@ impl Engine {
                 template,
                 offset: (0, 0),
                 since: Instant::now(),
+                stale: false,
             });
+        }
+        if done.replace && !done.last {
+            // Premier envoi (textes en cache) : le reste se traduit encore. Les anciennes
+            // traductions qui ne gênent aucun nouveau bloc restent affichées jusque-là,
+            // au lieu de laisser des trous pendant l'appel réseau.
+            let fresh: Vec<Rect> = self.tracked.iter().map(Tracked::rect).collect();
+            for mut old in removed {
+                let r = old.rect();
+                if !fresh.iter().any(|f| f.intersects(&r)) {
+                    old.stale = true;
+                    self.tracked.push(old);
+                }
+            }
         }
         self.retrack = true;
         let zones: Vec<String> = done

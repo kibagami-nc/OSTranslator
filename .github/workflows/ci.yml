@@ -82,6 +82,13 @@ jobs:
           page(90).save("replay/02.png")
           page(90, repl=(1, "The update has been installed.")).save("replay/03.png")
           page(90, repl=(1, "The update has been installed."), drop=3).save("replay/04.png")
+          os.makedirs("replay2", exist_ok=True)
+          lines = ["Settings have been saved.", "Your download will start shortly.",
+                   "Press any key to continue."]
+          page(0).save("replay2/01.png")
+          lines = ["Battery is running low now.", "Settings have been saved.",
+                   "Press any key to continue."]
+          page(0).save("replay2/02.png")
           EOF
           ./target/release/ostranslator --replay replay --engine debug --target fr | tee replay.txt
           # Défilement : les blocs suivent sans OCR, en gardant leur identifiant.
@@ -91,6 +98,10 @@ jobs:
           grep -A4 "^\[03.png\] ocr" replay.txt | grep -q "The update has been installed"
           # Texte effacé : retiré.
           if grep -A3 "^\[04.png\] ocr" replay.txt | grep -q "Connection lost"; then exit 1; fi
+          # Texte connu relu ailleurs (en cache) + texte nouveau : les deux restent affichés.
+          ./target/release/ostranslator --replay replay2 --engine debug --target fr | tee replay2.txt
+          grep -A3 "^\[02.png\] ocr, traduits" replay2.txt | grep -q "Settings"
+          grep -A3 "^\[02.png\] ocr, traduits" replay2.txt | grep -q "Battery"
 
       - uses: actions/upload-artifact@v4
         with:

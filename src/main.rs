@@ -4,6 +4,7 @@
 mod capture;
 mod config;
 mod live;
+mod local_server;
 mod ocr;
 mod overlay;
 mod pipeline;
@@ -35,6 +36,10 @@ struct Cli {
     /// Écrit une configuration exemple puis quitte
     #[arg(long)]
     init_config: bool,
+
+    /// Installe LibreTranslate (traduction hors ligne) dans un environnement Python dédié
+    #[arg(long)]
+    install_libretranslate: bool,
 
     /// Liste les écrans détectés puis quitte
     #[arg(long)]
@@ -105,6 +110,10 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if cli.install_libretranslate {
+        return local_server::install();
+    }
+
     if cli.list_monitors {
         for m in capture::list_monitors()? {
             println!(
@@ -131,7 +140,31 @@ fn run(cli: Cli) -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let mut processor = build_processor(&cfg)?;
+    // Mode console (--image, --once, --replay) : sans serveur, inutile d'aller plus loin.
+    let console = cli.image.is_some() || cli.once || !cli.replay.is_empty();
+    // Serveur LibreTranslate local : vit jusqu'à la fin de `run`, arrêté à sa destruction.
+    // Si le lancement échoue en mode overlay, l'appli démarre quand même et affiche
+    // l'erreur à chaque tentative de traduction.
+    let (server, server_state) = match local_server::start(&cfg.translate) {
+        Ok(s) => {
+            let state = s.as_ref().map(|s| s.state.clone());
+            (s, state)
+        }
+        Err(e) if !console => {
+            tracing::warn!("{e:#}");
+            (
+                None,
+                Some(local_server::ServerState::failed(format!("{e:#}"))),
+            )
+        }
+        Err(e) => return Err(e),
+    };
+    if console && let Some(s) = &server {
+        s.wait_ready(std::time::Duration::from_secs(
+            cfg.translate.server_timeout_s,
+        ))?;
+    }
+    let mut processor = build_processor(&cfg, server_state)?;
 
     if let Some(path) = &cli.image {
         let img = image::open(path)
@@ -153,7 +186,9 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    overlay::run(cfg, info, processor)
+    let result = overlay::run(cfg, info, processor);
+    drop(server);
+    result
 }
 
 fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf]) -> Result<()> {
@@ -222,7 +257,10 @@ fn apply_overrides(cfg: &mut Config, cli: &Cli) {
     }
 }
 
-fn build_processor(cfg: &Config) -> Result<Processor> {
+fn build_processor(
+    cfg: &Config,
+    server: Option<Arc<local_server::ServerState>>,
+) -> Result<Processor> {
     let languages = cfg
         .ocr
         .languages
@@ -230,7 +268,7 @@ fn build_processor(cfg: &Config) -> Result<Processor> {
         .unwrap_or_else(|| translate::tesseract_lang(&cfg.translate.source_lang).to_string());
     let ocr = ocr::Tesseract::new(&cfg.ocr, languages);
     ocr.check()?;
-    let engine = translate::build(&cfg.translate)?;
+    let engine = translate::build(&cfg.translate, server)?;
     Ok(Processor {
         ocr,
         translator: translate::CachedTranslator::new(engine, 5000),

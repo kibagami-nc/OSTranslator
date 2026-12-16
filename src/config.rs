@@ -33,18 +33,33 @@ pub struct TranslateConfig {
     pub target_lang: String,
     /// Clé API. Sinon variables d'environnement `OSTRANSLATOR_API_KEY`, `DEEPL_API_KEY`.
     pub api_key: Option<String>,
-    /// URL du serveur (LibreTranslate uniquement).
+    /// URL du serveur (LibreTranslate uniquement). Par défaut : serveur local.
     pub url: Option<String>,
+    /// LibreTranslate : lancer un serveur local au démarrage et l'arrêter à la fermeture.
+    pub local_server: bool,
+    /// Commande du serveur local. Par défaut : celle installée par `--install-libretranslate`,
+    /// sinon `libretranslate` dans le PATH.
+    pub server_command: Option<String>,
+    pub server_port: u16,
+    /// Langues chargées par le serveur local (`en,ja,fr`). Par défaut : source et cible.
+    pub server_languages: Option<String>,
+    /// Délai maximal de démarrage (le premier lancement télécharge les modèles).
+    pub server_timeout_s: u64,
 }
 
 impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
-            engine: Engine::Deepl,
+            engine: Engine::Libretranslate,
             source_lang: "auto".into(),
             target_lang: "fr".into(),
             api_key: None,
             url: None,
+            local_server: true,
+            server_command: None,
+            server_port: 5000,
+            server_languages: None,
+            server_timeout_s: 900,
         }
     }
 }
@@ -264,6 +279,12 @@ mod tests {
         let def = Config::default();
         assert_eq!(parsed.translate.engine, def.translate.engine);
         assert_eq!(parsed.translate.target_lang, def.translate.target_lang);
+        assert_eq!(parsed.translate.local_server, def.translate.local_server);
+        assert_eq!(parsed.translate.server_port, def.translate.server_port);
+        assert_eq!(
+            parsed.translate.server_timeout_s,
+            def.translate.server_timeout_s
+        );
         assert_eq!(parsed.ocr.psm, def.ocr.psm);
         assert_eq!(parsed.ocr.upscale, def.ocr.upscale);
         assert_eq!(parsed.overlay.force_x11, def.overlay.force_x11);

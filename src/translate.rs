@@ -6,19 +6,25 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::{Engine, TranslateConfig};
+use crate::local_server::{self, NotReady, ServerState};
+use std::sync::Arc;
 
 /// Moteur de traduction : reçoit un lot de textes, renvoie les traductions dans le même ordre.
 pub trait Translator: Send {
     fn translate(&self, texts: &[String]) -> Result<Vec<String>>;
 }
 
-pub fn build(cfg: &TranslateConfig) -> Result<Box<dyn Translator>> {
+/// `server` : état du serveur LibreTranslate local, s'il y en a un.
+pub fn build(
+    cfg: &TranslateConfig,
+    server: Option<Arc<ServerState>>,
+) -> Result<Box<dyn Translator>> {
     Ok(match cfg.engine {
         Engine::Debug => Box::new(DebugTranslator {
             target: cfg.target_lang.clone(),
         }),
         Engine::Deepl => Box::new(DeepL::new(cfg)?),
-        Engine::Libretranslate => Box::new(LibreTranslate::new(cfg)?),
+        Engine::Libretranslate => Box::new(LibreTranslate::new(cfg, server)?),
     })
 }
 
@@ -170,16 +176,30 @@ pub struct LibreTranslate {
     key: Option<String>,
     source: String,
     target: String,
+    server: Option<Arc<ServerState>>,
 }
 
 impl LibreTranslate {
-    fn new(cfg: &TranslateConfig) -> Result<Self> {
-        let base = cfg
-            .url
+    fn new(cfg: &TranslateConfig, server: Option<Arc<ServerState>>) -> Result<Self> {
+        let local = local_server::local_url(cfg);
+        let base = local
             .clone()
-            .unwrap_or_else(|| "http://localhost:5000".into());
+            .or_else(|| cfg.url.clone())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.server_port));
+        let client = if local.is_some() {
+            // Serveur local : jamais via un proxy, et la première traduction d'une
+            // langue (chargement du modèle) peut être lente.
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .no_proxy()
+                .build()
+                .context("création du client HTTP")?
+        } else {
+            http_client()?
+        };
         Ok(Self {
-            client: http_client()?,
+            server,
+            client,
             url: format!("{}/translate", base.trim_end_matches('/')),
             key: cfg.resolved_api_key(),
             source: cfg.source_lang.to_ascii_lowercase(),
@@ -203,6 +223,14 @@ struct LibreResponse {
 
 impl Translator for LibreTranslate {
     fn translate(&self, texts: &[String]) -> Result<Vec<String>> {
+        if let Some(st) = &self.server {
+            if let Some(f) = st.failure() {
+                bail!(f);
+            }
+            if !st.ready() {
+                return Err(NotReady.into());
+            }
+        }
         let mut body = json!({
             "q": texts,
             "source": self.source,

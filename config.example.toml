@@ -3,15 +3,28 @@
 # Windows : %APPDATA%\ostranslator\config.toml
 
 [translate]
-# deepl | libretranslate | debug
-engine = "deepl"
+# libretranslate | deepl | debug
+#   libretranslate : hors ligne, gratuit. Par défaut, OSTranslator lance un serveur
+#                    LibreTranslate local au démarrage et l'arrête à la fermeture
+#                    (installation : ostranslator --install-libretranslate).
+#   deepl          : meilleure qualité, clé API (gratuite jusqu'à 500 000 caractères/mois).
+engine = "libretranslate"
 # Codes ISO 639-1 (en, fr, zh, ja...). source_lang accepte aussi "auto".
 source_lang = "auto"
 target_lang = "fr"
 # Clé API (ou variable d'environnement OSTRANSLATOR_API_KEY / DEEPL_API_KEY).
 # api_key = ""
-# Serveur LibreTranslate (engine = "libretranslate").
+# Serveur LibreTranslate distant (désactive le serveur local), ex. "https://mon-serveur.fr".
 # url = "http://localhost:5000"
+# Serveur local : lancé et arrêté avec OSTranslator.
+local_server = true
+server_port = 5000
+# Commande du serveur (par défaut : celle de --install-libretranslate, sinon le PATH).
+# server_command = "libretranslate"
+# Langues chargées (par défaut : source et cible ; "en" si source_lang = "auto").
+# server_languages = "en,ja,fr"
+# Délai maximal de démarrage, en secondes (le premier lancement télécharge les modèles).
+server_timeout_s = 900
 
 [ocr]
 # Langues Tesseract du texte à lire (ex: "eng", "eng+fra", "chi_sim", "jpn").

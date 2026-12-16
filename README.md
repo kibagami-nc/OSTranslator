@@ -36,8 +36,14 @@ Vérifier avec `tesseract --list-langs`.
 
 ### Moteur de traduction
 
-- **DeepL** (par défaut) : clé API gratuite sur deepl.com (500 000 caractères/mois). Les clés gratuites finissent par `:fx`.
-- **LibreTranslate** : auto-hébergeable, par exemple `docker run -p 5000:5000 libretranslate/libretranslate`.
+- **LibreTranslate local** (par défaut) : hors ligne, gratuit, sans compte. OSTranslator lance un serveur LibreTranslate sur ton PC au démarrage et l'arrête à la fermeture. Installation, une seule fois (Python 3.8 à 3.13 requis) :
+
+  ```sh
+  ostranslator --install-libretranslate
+  ```
+
+  Il s'installe dans un environnement Python dédié (`~/.local/share/ostranslator/libretranslate` sous Linux, `%LOCALAPPDATA%\ostranslator\libretranslate` sous Windows). Au premier lancement, il télécharge les modèles des langues source et cible (connexion internet nécessaire, une à quelques minutes) ; ensuite tout fonctionne hors ligne. Avec `source_lang = "auto"`, seul l'anglais est chargé comme source : régler `translate.server_languages` (ex. `"en,ja,fr"`) pour en ajouter. Journal du serveur : `libretranslate.log` dans le même dossier de données. Un serveur LibreTranslate déjà lancé sur le port 5000 est réutilisé tel quel. `translate.url` vers un serveur distant désactive le serveur local.
+- **DeepL** : meilleure qualité, clé API gratuite sur deepl.com (500 000 caractères/mois). Les clés gratuites finissent par `:fx`.
 - **debug** : ne traduit pas, préfixe le texte avec `[fr]`. Pour tester sans clé.
 
 ### Compilation

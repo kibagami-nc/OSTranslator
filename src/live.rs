@@ -25,11 +25,14 @@ use xcap::Monitor;
 
 use crate::capture;
 use crate::config::Config;
+use crate::local_server::NotReady;
 use crate::pipeline::{Processor, RenderBlock, Shared};
 use crate::vision::{self, DiffGrid, Gray, Rect, Template, Track};
 
 /// Au-delà de cette fraction de l'écran à relire, une seule passe complète est plus rapide.
 const FULL_PASS_FRACTION: f64 = 0.5;
+/// Durée pendant laquelle un bloc qui vient d'apparaître n'est pas jugé « dérangé ».
+const SETTLING: Duration = Duration::from_millis(500);
 /// Pause après une erreur d'OCR ou de traduction avant de réessayer.
 const ERROR_BACKOFF: Duration = Duration::from_secs(3);
 
@@ -196,6 +199,9 @@ struct Tracked {
     template: Option<Template>,
     /// Décalage actuel depuis la lecture, en pixels physiques.
     offset: (i32, i32),
+    /// Publication du bloc : pendant son apparition, l'overlay n'a pas encore fini de le
+    /// dessiner et les captures (mode hide) changent à cause de lui.
+    since: Instant,
 }
 
 impl Tracked {
@@ -477,6 +483,7 @@ impl Engine {
     }
 
     fn publish_as(&self, event: &str) {
+        tracing::debug!("publication ({event}) : {} bloc(s)", self.tracked.len());
         let blocks: Vec<RenderBlock> = self.tracked.iter().map(|t| t.render(self.origin)).collect();
         self.shared.state.lock().unwrap().blocks = blocks;
         (self.wake)();
@@ -503,14 +510,18 @@ impl Engine {
     }
 
     /// Zones à ignorer dans les comparaisons : en mode `hide`, tout ce que l'overlay dessine.
+    /// Les blocs publiés y sont ajoutés : l'overlay ne les a peut-être pas encore dessinés.
     fn mask(&self) -> Vec<Rect> {
         if self.hide_mode {
-            self.shared
-                .drawn
-                .lock()
-                .unwrap()
+            let drawn = self.shared.drawn.lock().unwrap().clone();
+            drawn
                 .iter()
                 .map(|r| r.expand(6, 6).translate(-self.origin.0, -self.origin.1))
+                .chain(self.tracked.iter().map(|t| {
+                    let r = t.rect();
+                    // Le fond dessiné peut déborder du bloc quand la traduction est plus longue.
+                    Rect::new(r.x - 8, r.y - 8, r.w + 16, r.h + r.h / 2 + 16)
+                }))
                 .collect()
         } else {
             Vec::new()
@@ -600,8 +611,9 @@ impl Engine {
     /// On la retire ; la relecture suivante la remettra au bon endroit.
     fn drop_disturbed(&mut self, regions: &[Rect]) {
         let before = self.tracked.len();
-        self.tracked
-            .retain(|t| !disturbed(&t.rect(), t.block.line_height, regions));
+        self.tracked.retain(|t| {
+            t.since.elapsed() < SETTLING || !disturbed(&t.rect(), t.block.line_height, regions)
+        });
         if self.tracked.len() != before {
             self.publish_as("dérangés");
         }
@@ -744,6 +756,15 @@ impl Engine {
     fn apply(&mut self, done: Done) {
         let blocks = match done.result {
             Ok(b) => b,
+            Err(e) if e.downcast_ref::<NotReady>().is_some() => {
+                // Serveur de traduction local en cours de démarrage : message neutre,
+                // nouvel essai dans une seconde.
+                self.shared.set_status(e.to_string(), false);
+                self.reference = None;
+                self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                (self.wake)();
+                return;
+            }
             Err(e) => {
                 tracing::warn!("{e:#}");
                 self.shared.set_status(format!("{e:#}"), true);
@@ -794,6 +815,7 @@ impl Engine {
                 block: b,
                 template,
                 offset: (0, 0),
+                since: Instant::now(),
             });
         }
         self.retrack = true;

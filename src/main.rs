@@ -11,6 +11,7 @@ mod overlay;
 mod pipeline;
 mod platform;
 mod settings;
+mod textfix;
 mod translate;
 mod tray;
 mod vision;

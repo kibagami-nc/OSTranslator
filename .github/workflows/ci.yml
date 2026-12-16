@@ -103,6 +103,47 @@ jobs:
           grep -A3 "^\[02.png\] ocr, traduits" replay2.txt | grep -q "Settings"
           grep -A3 "^\[02.png\] ocr, traduits" replay2.txt | grep -q "Battery"
 
+      - name: Test du suivi du défilement en mode hide (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # Mode hide (--replay-hide) : défilement suivi sans voir le texte sous les traductions.
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw, ImageFont
+          import os, random
+          os.makedirs("replay_hide", exist_ok=True)
+          f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
+          lines = ["Settings have been saved.", "Your download will start shortly.",
+                   "Press any key to continue.", "Connection lost, retrying soon."]
+          rnd = random.Random(7)
+          pics = []
+          for k in range(4):
+              p = Image.new("RGB", (220, 90))
+              d = ImageDraw.Draw(p)
+              for y in range(0, 90, 10):
+                  for x in range(0, 220, 10):
+                      v = rnd.randrange(256)
+                      d.rectangle([x, y, x + 9, y + 9], fill=(v, (v * 3) % 256, 255 - v))
+              pics.append(p)
+          def page(off):
+              img = Image.new("RGB", (1600, 900), (248, 248, 248))
+              d = ImageDraw.Draw(img)
+              for i, t in enumerate(lines):
+                  d.text((120, 200 + i * 130 - off), t, font=f, fill=(25, 25, 25))
+                  img.paste(pics[i], (1150, 180 + i * 130 - off))
+              return img
+          page(0).save("replay_hide/01.png")
+          page(90).save("replay_hide/02.png")
+          page(150).save("replay_hide/03.png")
+          PY
+          ./target/release/ostranslator --replay replay_hide --replay-hide --engine debug --target fr | tee replay_hide.txt
+          # Les blocs suivent le défilement (même identifiant), sans attendre une relecture.
+          grep -A4 "^\[02.png\] suivi" replay_hide.txt | grep -q "#2 \[12[0-9],11[0-9] .*Settings"
+          grep -A4 "^\[02.png\] suivi" replay_hide.txt | grep -q "#5 \[12[0-9],50[0-9] .*Connection"
+          grep -A4 "^\[03.png\] suivi" replay_hide.txt | grep -q "#2 \[12[0-9],5[0-9] .*Settings"
+          # Seule la bande découverte est relue, pas tout l'écran ; les blocs déplacés restent.
+          if grep "^\[0[23].png\] ocr" replay_hide.txt | grep -q "0,0 1600x900"; then exit 1; fi
+          grep -A4 "^\[03.png\] ocr" replay_hide.txt | grep -q "#4 \[12[0-9],31[0-9] .*Press any key"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ostranslator-${{ runner.os }}

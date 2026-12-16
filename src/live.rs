@@ -10,8 +10,10 @@
 //!
 //! L'OCR n'est relancé que lorsque l'écran s'est stabilisé (`settle_ms`), ou au plus tard
 //! après `max_wait_ms` s'il bouge en continu. Pendant ce temps, les traductions déjà
-//! affichées suivent le texte grâce à `vision::Template` (mode `exclude` uniquement :
-//! en mode `hide`, les images capturées contiennent l'overlay lui-même).
+//! affichées suivent le texte grâce à `vision::Template` (mode `exclude`). En mode `hide`,
+//! les images capturées contiennent l'overlay lui-même : le texte sous les traductions est
+//! invisible, et c'est le décalage de ce qui les entoure (`vision::estimate_shift`) qui
+//! les fait suivre un défilement ou une fenêtre déplacée.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,11 +29,13 @@ use crate::capture;
 use crate::config::Config;
 use crate::local_server::NotReady;
 use crate::pipeline::{Processor, RenderBlock, Shared};
-use crate::vision::{self, DiffGrid, Gray, Rect, Template, Track};
+use crate::vision::{self, DiffGrid, Gray, Rect, RingMotion, Template, Track};
 
 /// Au-delà de cette fraction de l'écran à relire, une seule passe complète est plus rapide.
 const FULL_PASS_FRACTION: f64 = 0.5;
 /// Durée pendant laquelle un bloc qui vient d'apparaître n'est pas jugé « dérangé ».
+/// Mode hide : c'est aussi le temps pendant lequel l'ancienne place d'un bloc déplacé reste
+/// masquée (l'overlay le redessine, en glissant, une image ou deux plus tard).
 const SETTLING: Duration = Duration::from_millis(500);
 /// Pause après une erreur d'OCR ou de traduction avant de réessayer.
 const ERROR_BACKOFF: Duration = Duration::from_secs(3);
@@ -222,6 +226,12 @@ struct Tracked {
     stale: bool,
 }
 
+/// Zone que l'overlay peut couvrir pour un bloc : le fond dessiné peut déborder du bloc
+/// quand la traduction est plus longue.
+fn overlay_area(r: Rect) -> Rect {
+    Rect::new(r.x - 8, r.y - 8, r.w + 16, r.h + r.h / 2 + 16)
+}
+
 impl Tracked {
     fn rect(&self) -> Rect {
         Rect::new(
@@ -348,6 +358,14 @@ struct Engine {
     next_id: u64,
     /// Dernière image lue par l'OCR (propre : sans l'overlay).
     reference: Option<Gray>,
+    /// Mode hide : la même en couleurs, pour la décaler au pixel près quand l'écran défile.
+    reference_img: Option<Arc<RgbaImage>>,
+    /// Mode hide : places récentes des blocs déplacés (zone balayée), encore masquées le
+    /// temps que l'overlay les redessine.
+    trail: Vec<(Rect, Instant)>,
+    /// Mode hide : défilement suivi depuis l'envoi de la dernière relecture (zone, décalage),
+    /// pour placer ses blocs, lus avant, là où le texte se trouve maintenant.
+    job_shift: Option<(Rect, (i32, i32))>,
     prev: Option<Gray>,
     latest: Option<(Arc<RgbaImage>, Gray)>,
     last_motion: Instant,
@@ -394,6 +412,9 @@ impl LiveEngine {
             tracked: Vec::new(),
             next_id: 1,
             reference: None,
+            reference_img: None,
+            trail: Vec::new(),
+            job_shift: None,
             prev: None,
             latest: None,
             last_motion: now,
@@ -523,6 +544,8 @@ impl Engine {
     fn reset(&mut self) {
         self.tracked.clear();
         self.reference = None;
+        self.reference_img = None;
+        self.trail.clear();
         self.prev = None;
         self.latest = None;
         self.pending_since = None;
@@ -568,11 +591,8 @@ impl Engine {
             drawn
                 .iter()
                 .map(|r| r.expand(6, 6).translate(-self.origin.0, -self.origin.1))
-                .chain(self.tracked.iter().map(|t| {
-                    let r = t.rect();
-                    // Le fond dessiné peut déborder du bloc quand la traduction est plus longue.
-                    Rect::new(r.x - 8, r.y - 8, r.w + 16, r.h + r.h / 2 + 16)
-                }))
+                .chain(self.tracked.iter().map(|t| overlay_area(t.rect())))
+                .chain(self.trail.iter().map(|(r, _)| *r))
                 .collect()
         } else {
             Vec::new()
@@ -602,6 +622,8 @@ impl Engine {
             if self.crop_rect.is_some() {
                 self.tracked.clear();
                 self.reference = None;
+                self.reference_img = None;
+                self.trail.clear();
                 self.prev = None;
                 self.publish();
             }
@@ -621,7 +643,8 @@ impl Engine {
             return;
         }
         let gray = Gray::from_rgba(&img, vision::factor_for(img.width()));
-        let mask = self.mask();
+        self.trail.retain(|(_, at)| at.elapsed() < SETTLING);
+        let mut mask = self.mask();
 
         let moved = match &self.prev {
             Some(p) => DiffGrid::compute(p, &gray, &mask)
@@ -639,12 +662,17 @@ impl Engine {
         if moved
             && self.hide_mode
             && !self.tracked.is_empty()
-            && let Some(p) = &self.prev
+            && let Some(p) = self.prev.take()
         {
-            let regions = DiffGrid::compute(p, &gray, &mask)
+            let regions = DiffGrid::compute(&p, &gray, &mask)
                 .map(|d| d.regions())
                 .unwrap_or_default();
-            self.drop_disturbed(&regions);
+            if self.follow(&p, &gray, &img, &mask, &regions) {
+                // Les blocs ont bougé : leurs nouvelles places (et les anciennes) sont masquées.
+                mask = self.mask();
+            } else {
+                self.drop_disturbed(&regions);
+            }
         }
         self.retrack = false;
 
@@ -710,6 +738,127 @@ impl Engine {
         if self.tracked.len() != before {
             self.publish_as("dérangés");
         }
+    }
+
+    /// Mode hide : suit un défilement ou une fenêtre déplacée sans voir le texte sous les
+    /// traductions, d'après ce qui bouge autour d'elles (hors du masque). Les blocs proches
+    /// de ce qui a changé sont décalés, ceux qui sortent de l'image retirés. `false` si
+    /// aucun décalage cohérent n'est trouvé ou aucun bloc à déplacer (rien n'est modifié).
+    fn follow(
+        &mut self,
+        prev: &Gray,
+        gray: &Gray,
+        img: &RgbaImage,
+        mask: &[Rect],
+        regions: &[Rect],
+    ) -> bool {
+        let Some((last, _)) = &self.latest else {
+            return false;
+        };
+        let radius = self.cfg.capture.track_radius as i32;
+        let Some(shift) = vision::estimate_shift((prev, last), (gray, img), mask, regions, radius)
+        else {
+            return false;
+        };
+        let (dx, dy) = (shift.dx, shift.dy);
+        // Blocs à déplacer : ceux près de ce qui a changé, sauf si leur pourtour visible n'a
+        // pas bougé. Un pourtour uni ou masqué ne dit rien : le bloc suit le mouvement global
+        // (une erreur se corrige à la relecture suivante, la zone ayant changé).
+        let Some(changed) = regions
+            .iter()
+            .chain(&shift.patches)
+            .copied()
+            .reduce(|a, b| a.union(&b))
+        else {
+            return false;
+        };
+        let check = vision::RingCheck::new(prev, last, img, mask);
+        let moving: Vec<bool> = self
+            .tracked
+            .iter()
+            .map(|t| {
+                let margin = (t.block.line_height as i32).max(12);
+                let r = t.rect();
+                r.expand(margin, margin).intersects(&changed)
+                    && check.motion(&r, margin, (dx, dy)) != RingMotion::Static
+            })
+            .collect();
+        if !moving.iter().any(|m| *m) {
+            return false;
+        }
+        // Zone qui défile : les zones modifiées où les vignettes se sont retrouvées ou qui
+        // touchent un bloc déplacé, et les places balayées par ces blocs.
+        let rings: Vec<Rect> = self
+            .tracked
+            .iter()
+            .zip(&moving)
+            .filter(|(_, m)| **m)
+            .map(|(t, _)| {
+                let margin = (t.block.line_height as i32).max(12);
+                t.rect().expand(margin, margin)
+            })
+            .collect();
+        let mut zone = regions
+            .iter()
+            .filter(|r| {
+                shift.patches.iter().any(|p| p.intersects(r))
+                    || rings.iter().any(|g| g.intersects(r))
+            })
+            .copied()
+            .reduce(|a, b| a.union(&b));
+        let (w, h) = img.dimensions();
+        let now = Instant::now();
+        let mut kept = Vec::with_capacity(self.tracked.len());
+        for (mut t, m) in self.tracked.drain(..).zip(moving) {
+            if !m {
+                kept.push(t);
+                continue;
+            }
+            let old = t.rect();
+            t.offset.0 += dx;
+            t.offset.1 += dy;
+            let new = t.rect();
+            // L'overlay glisse de l'ancienne place à la nouvelle : toute la zone balayée
+            // peut contenir le bloc pendant quelques images.
+            let area = overlay_area(old.union(&new));
+            self.trail.push((area, now));
+            zone = Some(zone.map_or(area, |z| z.union(&area)));
+            if new.x >= 0 && new.y >= 0 && new.right() <= w as i32 && new.bottom() <= h as i32 {
+                kept.push(t);
+            }
+        }
+        self.tracked = kept;
+        tracing::debug!("défilement suivi ({dx}, {dy})");
+        if let Some(zone) = zone {
+            self.shift_reference(zone, dx, dy);
+            if self.busy {
+                self.job_shift = Some(match self.job_shift {
+                    Some((z, (sx, sy))) => (z.union(&zone), (sx + dx, sy + dy)),
+                    None => (zone, (dx, dy)),
+                });
+            }
+        }
+        self.publish_as("suivi");
+        true
+    }
+
+    /// Décale la référence comme l'écran dans la zone qui défile : le texte déjà lu qui a
+    /// seulement bougé n'est pas relu, seule la bande découverte (marquée inconnue) l'est.
+    fn shift_reference(&mut self, zone: Rect, dx: i32, dy: i32) {
+        let (Some(img), Some(gray)) = (self.reference_img.as_mut(), &self.reference) else {
+            return;
+        };
+        if img.dimensions() != gray.src {
+            return;
+        }
+        let f = gray.f;
+        let img = Arc::make_mut(img);
+        let unknown = vision::shift_within(img, zone, dx, dy);
+        let mut g = Gray::from_rgba(img, f);
+        for r in &unknown {
+            g.mark_unknown(r);
+        }
+        self.reference = Some(g);
     }
 
     /// Zones modifiées assez grandes pour compter : un curseur qui clignote, une icône
@@ -831,6 +980,7 @@ impl Engine {
 
     fn make_job(&mut self, src: &Source) -> Option<Job> {
         self.pending_since = None;
+        self.job_shift = None;
         let periodic = std::mem::take(&mut self.periodic);
         let (frame, gray) = self.clean_frame(src)?;
         let (w, h) = frame.dimensions();
@@ -864,6 +1014,7 @@ impl Engine {
             }
             _ => vec![full],
         };
+        self.reference_img = self.hide_mode.then(|| frame.clone());
         if crops.is_empty() {
             self.reference = Some(gray);
             return None;
@@ -883,6 +1034,7 @@ impl Engine {
                 // nouvel essai dans une seconde.
                 self.shared.set_status(e.to_string(), false);
                 self.reference = None;
+                self.reference_img = None;
                 self.retry_at = Some(Instant::now() + Duration::from_secs(1));
                 (self.wake)();
                 return;
@@ -897,6 +1049,7 @@ impl Engine {
                 }
                 // On relira ces zones plus tard.
                 self.reference = None;
+                self.reference_img = None;
                 self.retry_at = Some(Instant::now() + ERROR_BACKOFF);
                 (self.wake)();
                 return;
@@ -906,12 +1059,29 @@ impl Engine {
         self.shared.clear_error();
         tracing::debug!("{} bloc(s) en {:?}", blocks.len(), done.elapsed);
 
+        // Mode hide : l'écran a défilé pendant la relecture, ses zones et ses blocs sont
+        // ramenés là où le texte se trouve maintenant.
+        let job_shift = self.job_shift;
+        let drift = |r: &Rect| match job_shift {
+            Some((zone, d)) if zone.intersects(r) => d,
+            _ => (0, 0),
+        };
+        let (w, h) = done.gray.src;
+        let full = Rect::new(0, 0, w as i32, h as i32);
+        let crops: Vec<Rect> = done
+            .crops
+            .iter()
+            .map(|c| {
+                let (dx, dy) = drift(c);
+                if *c == full { *c } else { c.translate(dx, dy) }
+            })
+            .collect();
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for t in self.tracked.drain(..) {
             // Second envoi : les anciennes traductions gardées en attendant cèdent la place.
             let stale = !done.replace && t.stale;
-            if stale || done.replace && done.crops.iter().any(|c| c.intersects(&t.rect())) {
+            if stale || done.replace && crops.iter().any(|c| c.intersects(&t.rect())) {
                 removed.push(t);
             } else {
                 kept.push(t);
@@ -956,12 +1126,14 @@ impl Engine {
                 b.text
             );
             let rect = Rect::new(b.x as i32, b.y as i32, b.w.ceil() as i32, b.h.ceil() as i32);
+            let offset = drift(&rect);
+            let now = rect.translate(offset.0, offset.1);
             // Même texte au même endroit qu'avant : on garde l'identifiant (pas de clignotement).
             let reuse = removed.iter().position(|old| {
                 let o = old.rect();
                 old.block.source == b.source
-                    && (o.x - rect.x).abs() <= o.h.max(rect.h) * 2
-                    && (o.y - rect.y).abs() <= o.h.max(rect.h) * 2
+                    && (o.x - now.x).abs() <= o.h.max(now.h) * 2
+                    && (o.y - now.y).abs() <= o.h.max(now.h) * 2
             });
             b.id = match reuse {
                 Some(i) => removed.swap_remove(i).block.id,
@@ -974,7 +1146,7 @@ impl Engine {
             self.tracked.push(Tracked {
                 block: b,
                 template,
-                offset: (0, 0),
+                offset,
                 since: Instant::now(),
                 stale: false,
             });

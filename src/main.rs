@@ -70,6 +70,11 @@ struct Cli {
     #[arg(long, value_name = "FICHIER|DOSSIER", num_args = 1..)]
     replay: Vec<PathBuf>,
 
+    /// Avec --replay : moteur en mode hide (les traductions ne sont pas exclues des
+    /// captures ; le défilement est suivi d'après ce qui les entoure)
+    #[arg(long, requires = "replay")]
+    replay_hide: bool,
+
     /// Index de l'écran à traduire
     #[arg(short, long)]
     monitor: Option<usize>,
@@ -202,7 +207,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if !cli.replay.is_empty() {
-        return replay(cfg, processor, &cli.replay);
+        return replay(cfg, processor, &cli.replay, cli.replay_hide);
     }
 
     let (monitor, info) = capture::select_monitor(cfg.capture.monitor)?;
@@ -223,7 +228,7 @@ fn run(cli: Cli) -> Result<()> {
     result
 }
 
-fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf]) -> Result<()> {
+fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf], hide_mode: bool) -> Result<()> {
     let mut files = Vec::new();
     for p in inputs {
         if p.is_dir() {
@@ -249,7 +254,7 @@ fn replay(cfg: Config, processor: Processor, inputs: &[PathBuf]) -> Result<()> {
         monitor_index: 0,
         processor,
         shared: shared.clone(),
-        hide_mode: false,
+        hide_mode,
         config: cfg,
         wake: Arc::new(|| {}),
         replay: Some(files),

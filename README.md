@@ -12,7 +12,7 @@ Les installeurs sont publiés sur la page [Releases](https://github.com/kibagami
 
 1. Télécharger `OSTranslator-<version>-windows-x64-setup.exe` et le lancer. Windows SmartScreen peut avertir que l'éditeur est inconnu : « Informations complémentaires » puis « Exécuter quand même ».
 2. Tesseract OCR est **inclus** (anglais, français, allemand, espagnol, italien, portugais, russe, japonais, chinois simplifié et traditionnel, coréen) : rien d'autre à installer pour l'OCR.
-3. Pour la traduction hors ligne, lancer une fois **Menu Démarrer > OSTranslator > Installer la traduction hors ligne (LibreTranslate)** (Python 3.8 à 3.13 requis, voir [python.org](https://www.python.org/downloads/windows/)). Sinon, utiliser DeepL (voir [Moteur de traduction](#moteur-de-traduction)).
+3. Pour la traduction hors ligne, lancer une fois **Menu Démarrer > OSTranslator > Installer la traduction hors ligne (LibreTranslate)** (Python 3.8 à 3.13 requis, voir [python.org](https://www.python.org/downloads/windows/)). Sans rien installer, Google Traduction (`engine = "google"`, en ligne) ou DeepL fonctionnent aussi (voir [Moteur de traduction](#moteur-de-traduction)).
 4. Lancer **OSTranslator** depuis le menu Démarrer. L'option « Ajouter au PATH » de l'installeur permet aussi de taper `ostranslator ...` dans un terminal.
 
 Sans installation : `OSTranslator-<version>-windows-x64-portable.zip`, à décompresser n'importe où (Tesseract inclus dans le sous-dossier `tesseract`).

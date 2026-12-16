@@ -93,7 +93,8 @@ pub struct OcrConfig {
     pub min_confidence: f32,
     /// Agrandit l'image avant l'OCR (2.0 aide pour le petit texte, mais coûte plus de CPU).
     pub upscale: f32,
-    /// Processus Tesseract lancés en parallèle sur les zones modifiées (0 = automatique).
+    /// Processus Tesseract lancés en parallèle sur les zones modifiées et sur les bandes
+    /// d'une grande zone (0 = automatique).
     pub threads: usize,
 }
 
@@ -106,6 +107,19 @@ impl Default for OcrConfig {
             min_confidence: 45.0,
             upscale: 1.0,
             threads: 0,
+        }
+    }
+}
+
+impl OcrConfig {
+    /// Nombre de processus Tesseract lancés en parallèle : `threads`, ou par défaut un par
+    /// cœur moins un (pour la capture et l'interface), entre 1 et 4.
+    pub fn worker_threads(&self) -> usize {
+        match self.threads {
+            0 => std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(1).clamp(1, 4))
+                .unwrap_or(2),
+            n => n.clamp(1, 16),
         }
     }
 }

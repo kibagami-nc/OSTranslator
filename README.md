@@ -11,7 +11,7 @@ Mode direct (par défaut, `capture.live = true`) :
 1. **Capture continue** de l'écran (`xcap`) à 15 images/s (`capture.fps`). Sous Windows, via l'enregistreur DXGI, qui ne livre une image que lorsque l'écran change.
 2. **Suivi** : chaque image est réduite en niveaux de gris (≈ 3 ms en 1080p). Les traductions affichées sont recalées sur leur texte d'origine à chaque image, ce qui leur permet de suivre un défilement ou une fenêtre déplacée sans attendre l'OCR. Une traduction dont le texte a changé ou disparu est retirée tout de suite.
 3. **Zones modifiées** : l'image est comparée à la dernière image lue. Seules les zones qui ont changé sont relues, élargies aux paragraphes qu'elles touchent.
-4. **OCR** avec Tesseract, lancé dès que l'écran est immobile depuis `settle_ms` (150 ms), ou au plus tard après `max_wait_ms` s'il bouge sans arrêt. Les zones sont lues en parallèle par plusieurs processus Tesseract (`ocr.threads`).
+4. **OCR** avec Tesseract, lancé dès que l'écran est immobile depuis `settle_ms` (150 ms), ou au plus tard après `max_wait_ms` s'il bouge sans arrêt. Les zones sont lues en parallèle par plusieurs processus Tesseract (`ocr.threads`) ; une grande zone (l'écran entier à la première passe) est découpée en bandes horizontales entre les lignes de texte, lues elles aussi en parallèle.
 5. **Traduction** (DeepL ou LibreTranslate) en un seul lot, avec cache : un texte déjà vu s'affiche sans appel réseau.
 6. **Overlay** (`egui`) : chaque traduction est dessinée à l'emplacement du texte d'origine, avec un léger glissement quand elle bouge et un fondu quand elle apparaît ou disparaît (`overlay.animate`).
 

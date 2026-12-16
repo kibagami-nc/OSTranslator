@@ -36,7 +36,8 @@ psm = 3
 min_confidence = 45.0
 # Agrandissement avant OCR : 2.0 aide pour le petit texte (plus lent).
 upscale = 1.0
-# Processus Tesseract en parallèle sur les zones modifiées (0 = automatique).
+# Processus Tesseract en parallèle sur les zones modifiées et les bandes d'une grande
+# zone (0 = automatique).
 threads = 0
 
 [capture]

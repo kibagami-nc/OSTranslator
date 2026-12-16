@@ -12,7 +12,7 @@ use crate::capture::{self, ChangeDetector};
 use crate::config::{Config, Region};
 use crate::ocr::{Tesseract, TextBlock};
 use crate::translate::CachedTranslator;
-use crate::vision::Rect;
+use crate::vision::{self, Gray, Rect};
 
 /// Bloc traduit prêt à afficher. Coordonnées en pixels physiques, relatives à l'écran capturé.
 #[derive(Debug, Clone)]
@@ -93,31 +93,51 @@ impl Shared {
 pub struct Processor {
     pub ocr: Tesseract,
     pub translator: CachedTranslator,
+    /// Processus Tesseract en parallèle pour `process` (voir `OcrConfig::worker_threads`).
+    pub threads: usize,
 }
 
 impl Processor {
     pub fn process(&mut self, img: &RgbaImage) -> Result<Vec<RenderBlock>> {
-        let blocks = self.ocr.recognize(img)?;
+        let (w, h) = img.dimensions();
+        let full = Rect::new(0, 0, w as i32, h as i32);
+        let blocks = self.recognize_regions(img, &[full], self.threads)?;
         self.translate_blocks(img, blocks)
     }
 
     /// OCR des seules zones `crops` (pixels de `img`), lancé en parallèle sur `threads`
     /// processus Tesseract. Coordonnées relatives à `img`.
+    ///
+    /// Une zone haute (l'écran entier lors d'une première passe) est découpée en bandes
+    /// horizontales le long des espaces entre les lignes (`vision::split_bands`), lues en
+    /// parallèle : un seul Tesseract sur 1920x1080 prend plusieurs secondes sur un portable.
     pub fn recognize_regions(
         &self,
         img: &RgbaImage,
         crops: &[Rect],
         threads: usize,
     ) -> Result<Vec<TextBlock>> {
-        let (w, h) = img.dimensions();
-        let full = crops.len() == 1 && crops[0] == Rect::new(0, 0, w as i32, h as i32);
-        if full {
-            return self.ocr.recognize(img);
+        let threads = threads.max(1);
+        let tall = |c: &Rect| c.h >= 2 * vision::MIN_BAND;
+        let mut parts: Vec<Rect> = Vec::with_capacity(crops.len());
+        if threads > 1 && crops.iter().any(tall) {
+            let gray = Gray::from_rgba(img, vision::factor_for(img.width()));
+            for c in crops {
+                if tall(c) {
+                    parts.extend(vision::split_bands(&gray, c, threads));
+                } else {
+                    parts.push(*c);
+                }
+            }
+            if parts.len() > crops.len() {
+                tracing::debug!("{} zone(s) lue(s) en {} bande(s)", crops.len(), parts.len());
+            }
+        } else {
+            parts.extend_from_slice(crops);
         }
         let ocr = &self.ocr;
-        let threads = threads.max(1);
-        let mut results: Vec<Result<Vec<TextBlock>>> = Vec::with_capacity(crops.len());
-        for chunk in crops.chunks(threads) {
+        let mut results: Vec<Result<Vec<TextBlock>>> = Vec::with_capacity(parts.len());
+        for chunk in parts.chunks(threads) {
             std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()

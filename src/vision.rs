@@ -308,6 +308,101 @@ pub fn plan_crops(dirty: &[Rect], blocks: &[Rect], width: u32, height: u32) -> V
         .collect()
 }
 
+/// Hauteur minimale d'une bande lue par un Tesseract séparé, en pixels physiques.
+pub const MIN_BAND: i32 = 120;
+/// Écart de luminance entre deux pixels réduits voisins qui marque un contour.
+const EDGE_DELTA: u8 = 16;
+/// Hauteur minimale d'une gouttière, en pixels réduits (1 de marge de chaque côté).
+const MIN_GUTTER: i32 = 3;
+
+/// Découpe `r` (pixels physiques) en bandes horizontales lisibles séparément, pour lancer
+/// un Tesseract par bande. Les coupes passent uniquement par des « gouttières » : rangées
+/// de pixels unies sur toute la largeur, une ligne de texte n'est donc jamais coupée.
+///
+/// Vise `n` bandes de hauteurs comparables (au moins `MIN_BAND`) et préfère, autour de
+/// chaque coupe idéale, la gouttière la plus haute (l'espace entre deux paragraphes plutôt
+/// qu'entre deux lignes). Sans gouttière convenable, `r` est rendu tel quel. Les bandes
+/// voisines se recouvrent dans la gouttière, qui ne contient aucun texte : chacune garde
+/// un peu de marge autour de ses lignes.
+pub fn split_bands(g: &Gray, r: &Rect, n: usize) -> Vec<Rect> {
+    let n = n.min((r.h / MIN_BAND).max(1) as usize);
+    let gr = g.to_gray_rect(r);
+    if n < 2 || gr.w < 2 || gr.h < 2 * MIN_GUTTER {
+        return vec![*r];
+    }
+    let f = g.f as i32;
+    let cols = (gr.w - 1) as usize;
+    let edge = |x: i32, y: i32| g.at(x, y).abs_diff(g.at(x + 1, y)) > EDGE_DELTA;
+
+    // Colonnes où un contour traverse presque toute la zone : bordure de fenêtre, séparateur
+    // vertical, bord d'une barre latérale. Aucune ligne de texte n'est aussi haute.
+    let mut counts = vec![0i32; cols];
+    for y in gr.y..gr.bottom() {
+        for (i, c) in counts.iter_mut().enumerate() {
+            if edge(gr.x + i as i32, y) {
+                *c += 1;
+            }
+        }
+    }
+    let structure: Vec<bool> = counts.iter().map(|c| *c * 5 >= gr.h * 4).collect();
+    let gutter = |y: i32| (0..cols).all(|i| structure[i] || !edge(gr.x + i as i32, y));
+
+    // Gouttières : suites de rangées unies, (début, fin exclue) en pixels réduits.
+    let mut runs: Vec<(i32, i32)> = Vec::new();
+    let mut start = None;
+    for y in gr.y..=gr.bottom() {
+        match (y < gr.bottom() && gutter(y), start) {
+            (true, None) => start = Some(y),
+            (false, Some(s)) => {
+                if y - s >= MIN_GUTTER {
+                    runs.push((s, y));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+
+    // Coupe k : la gouttière la plus haute dans une fenêtre d'une demi-bande autour de la
+    // position idéale, en gardant au moins `MIN_BAND` de part et d'autre.
+    let band = r.h as f32 / n as f32;
+    let mut cuts: Vec<(i32, i32)> = Vec::new();
+    let mut last = r.y;
+    for k in 1..n {
+        let target = r.y as f32 + band * k as f32;
+        let best = runs
+            .iter()
+            .map(|&(s, e)| (s, e, (s + e) * f / 2))
+            .filter(|&(_, _, mid)| {
+                mid - last >= MIN_BAND
+                    && r.bottom() - mid >= MIN_BAND
+                    && (mid as f32 - target).abs() <= band / 2.0
+            })
+            .max_by(|a, b| {
+                (a.1 - a.0).cmp(&(b.1 - b.0)).then_with(|| {
+                    let da = (a.2 as f32 - target).abs();
+                    let db = (b.2 as f32 - target).abs();
+                    db.total_cmp(&da)
+                })
+            });
+        if let Some((s, e, mid)) = best {
+            cuts.push((s, e));
+            last = mid;
+        }
+    }
+
+    let mut bands = Vec::with_capacity(cuts.len() + 1);
+    let mut top = r.y;
+    for (s, e) in cuts {
+        // La bande du haut s'arrête avant la dernière rangée de la gouttière, celle du bas
+        // commence après la première : une rangée de marge contre les contours estompés.
+        bands.push(Rect::new(r.x, top, r.w, (e - 1) * f - top));
+        top = (s + 1) * f;
+    }
+    bands.push(Rect::new(r.x, top, r.w, r.bottom() - top));
+    bands
+}
+
 /// Empreinte d'un bloc de texte, pour le retrouver dans les images suivantes.
 #[derive(Debug, Clone)]
 pub struct Template {
@@ -501,6 +596,104 @@ mod tests {
 
     fn blank(w: u32, h: u32) -> RgbaImage {
         RgbaImage::from_pixel(w, h, Rgba([235, 235, 235, 255]))
+    }
+
+    /// Vérifie que les bandes pavent `r` sans trou et qu'aucune ne coupe un texte.
+    fn check_bands(bands: &[Rect], r: &Rect, texts: &[Rect]) {
+        assert_eq!(bands[0].y, r.y, "{bands:?}");
+        assert_eq!(bands.last().unwrap().bottom(), r.bottom(), "{bands:?}");
+        for w in bands.windows(2) {
+            assert!(w[1].y <= w[0].bottom(), "trou entre bandes : {bands:?}");
+            assert!(w[1].y > w[0].y, "{bands:?}");
+        }
+        for b in bands {
+            assert_eq!((b.x, b.w), (r.x, r.w));
+            assert!(b.h >= MIN_BAND / 2, "bande trop basse : {b:?}");
+            for t in texts {
+                let inside = t.y >= b.y && t.bottom() <= b.bottom();
+                assert!(inside || !b.intersects(t), "{b:?} coupe le texte {t:?}");
+            }
+        }
+        for t in texts {
+            assert!(bands.iter().any(|b| t.y >= b.y && t.bottom() <= b.bottom()));
+        }
+    }
+
+    /// Écran 1920x1080 : barre latérale bordée d'un trait, lignes de texte de hauteurs et
+    /// d'espacements variés dans les deux colonnes.
+    fn screen() -> (RgbaImage, Vec<Rect>) {
+        let mut img = blank(1920, 1080);
+        for y in 0..1080 {
+            for x in 0..300 {
+                img.put_pixel(x, y, Rgba([200, 205, 215, 255]));
+            }
+            img.put_pixel(300, y, Rgba([120, 120, 130, 255]));
+        }
+        let mut texts = Vec::new();
+        for i in 0..6 {
+            texts.push(Rect::new(24, 70 + i * 47, 200, 17));
+        }
+        let mut y = 50;
+        for i in 0..20 {
+            let h = if i % 4 == 0 { 30 } else { 20 };
+            texts.push(Rect::new(360, y, 900 + (i % 3) * 150, h));
+            y += h + if i % 3 == 2 { 40 } else { 13 };
+        }
+        for (i, t) in texts.iter().enumerate() {
+            draw_text(&mut img, *t, i as u32 + 1);
+        }
+        (img, texts)
+    }
+
+    #[test]
+    fn bands_follow_gutters_between_lines() {
+        let (img, texts) = screen();
+        let g = Gray::from_rgba(&img, factor_for(1920));
+        let r = Rect::new(0, 0, 1920, 1080);
+        for n in [2, 3, 4, 8] {
+            let bands = split_bands(&g, &r, n);
+            assert!(bands.len() >= 2 && bands.len() <= n, "n={n} : {bands:?}");
+            check_bands(&bands, &r, &texts);
+        }
+        // Zone décalée, coordonnées non alignées sur le facteur de réduction.
+        let r = Rect::new(311, 33, 1301, 777);
+        let bands = split_bands(&g, &r, 4);
+        assert!(bands.len() >= 2, "{bands:?}");
+        let inner: Vec<Rect> = texts
+            .iter()
+            .filter(|t| t.y >= r.y && t.bottom() <= r.bottom())
+            .copied()
+            .collect();
+        check_bands(&bands, &r, &inner);
+    }
+
+    #[test]
+    fn bands_have_comparable_heights() {
+        let (img, _) = screen();
+        let g = Gray::from_rgba(&img, 2);
+        let bands = split_bands(&g, &Rect::new(0, 0, 1920, 1080), 4);
+        assert_eq!(bands.len(), 4, "{bands:?}");
+        for b in &bands {
+            assert!((140..=410).contains(&b.h), "{bands:?}");
+        }
+    }
+
+    #[test]
+    fn no_band_without_gutter() {
+        // Texture partout (photo, vidéo) : aucune rangée unie, on ne coupe pas.
+        let img = RgbaImage::from_fn(1280, 720, |x, y| {
+            let v = ((x * 7) ^ (y * 13)) as u8;
+            Rgba([v, v, v, 255])
+        });
+        let r = Rect::new(0, 0, 1280, 720);
+        assert_eq!(split_bands(&Gray::from_rgba(&img, 2), &r, 4), vec![r]);
+        // Zone trop basse pour deux bandes, ou un seul thread.
+        let (img, _) = screen();
+        let g = Gray::from_rgba(&img, 2);
+        let low = Rect::new(0, 40, 1920, 2 * MIN_BAND - 1);
+        assert_eq!(split_bands(&g, &low, 4), vec![low]);
+        let full = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(split_bands(&g, &full, 1), vec![full]);
     }
 
     #[test]

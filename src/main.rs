@@ -272,6 +272,7 @@ fn build_processor(
     Ok(Processor {
         ocr,
         translator: translate::CachedTranslator::new(engine, 5000),
+        threads: cfg.ocr.worker_threads(),
     })
 }
 

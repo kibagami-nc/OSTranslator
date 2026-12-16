@@ -348,12 +348,7 @@ impl LiveEngine {
     }
 
     fn run(self) {
-        let threads = match self.config.ocr.threads {
-            0 => std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(1).clamp(1, 4))
-                .unwrap_or(2),
-            n => n.clamp(1, 16),
-        };
+        let threads = self.config.ocr.worker_threads();
         let (job_tx, done_rx) = spawn_ocr(self.processor, threads, self.wake.clone());
         let now = Instant::now();
         let mut e = Engine {

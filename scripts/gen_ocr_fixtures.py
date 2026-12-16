@@ -129,6 +129,53 @@ def main():
     draw_lines(img, hud, font(17), (235, 235, 235), x=22, y=18, gap=1.7)
     save("12_hud_translucent", img, hud)
 
+    # --- Cas plus durs, proches d'écrans réels ---
+    free = "/usr/share/fonts/truetype/freefont/"
+
+    # Lissage sous-pixel (ClearType) : franges colorées autour des lettres.
+    f3 = ImageFont.truetype(FONTS + "DejaVuSans.ttf", 13)
+    # Texte étiré x3 en largeur puis chaque triplet de colonnes devient R, G, B.
+    wide = Image.new("L", (W, 130), 255)
+    ImageDraw.Draw(wide).text((20, 20), "\n".join(EN), font=f3, fill=0, spacing=11)
+    wide = wide.resize((W * 3, 130), Image.BICUBIC)
+    px = wide.load()
+    img = Image.new("RGB", (W, 130))
+    out = img.load()
+    for y in range(130):
+        for x in range(W):
+            out[x, y] = (px[3 * x, y], px[3 * x + 1, y], px[3 * x + 2, y])
+    save("13_cleartype_small", img, EN)
+
+    img = Image.new("RGB", (W, 120), (250, 248, 240))
+    serif = ImageFont.truetype(free + "FreeSerifItalic.ttf", 15)
+    draw_lines(img, FR, serif, (40, 30, 20))
+    save("14_serif_italic_fr", img, FR)
+
+    img = noise_bg(W, 120, 21)
+    draw_lines(img, EN, font(14), (250, 250, 250))
+    save("15_light_on_photo", img, EN)
+
+    img = Image.new("RGB", (W, 70), "white")
+    draw_lines(img, EN, font(9), (60, 60, 60), x=6, y=6, gap=1.5)
+    save("16_tiny_9px", img, EN)
+
+    # Police pixel sans lissage, agrandie x2 (jeux rétro).
+    small = Image.new("RGB", (W // 2, 70), (20, 20, 60))
+    ds = ImageDraw.Draw(small)
+    ds.fontmode = "1"
+    for i, line in enumerate(EN):
+        ds.text((8, 8 + i * 18), line, font=font(11), fill=(255, 255, 255))
+    img = small.resize((W, 140), Image.NEAREST)
+    save("17_pixel_font", img, EN)
+
+    # Boîte de dialogue : cadre collé au texte (lu parfois comme « | » ou « l »).
+    dlg = ["Merchant: Welcome, traveler!", "Would you like to see my wares?"]
+    img = Image.new("RGB", (460, 110), (10, 10, 10))
+    d = ImageDraw.Draw(img)
+    d.rectangle([6, 6, 453, 103], outline=(220, 220, 220), width=3)
+    draw_lines(img, dlg, font(17), (240, 240, 240), x=16, y=20, gap=1.8)
+    save("18_dialog_frame", img, dlg)
+
 
 if __name__ == "__main__":
     main()

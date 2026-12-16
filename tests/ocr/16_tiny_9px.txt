@@ -1,0 +1,3 @@
+The quick brown fox jumps over the lazy dog.
+Press any key to continue your journey.
+Your inventory is full, drop an item first.
